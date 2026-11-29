@@ -25,13 +25,13 @@ except ImportError:
 
 from notion_api import NotionClient
 import notion_api as _notion_api
-from automations import AUTOMATIONS, GOVERNANCE, register_data_source, clear_data_sources
+from automations import AUTOMATIONS, GOVERNANCE, register_data_source, clear_data_sources, property_warnings, _data_source_configs
 from bot_notes import clear_bot_notes, flush_bot_notes
 import recurring_tasks
 from recurring_tasks import BOT_CREATED_PAGES_KEY, page_data_source_id
 import hub
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 NOTION_API_MIN_VERSION = "1.4.0"
 
 parser = argparse.ArgumentParser(description="Notion automation daemon")
@@ -147,6 +147,10 @@ def run_governance(client: NotionClient, trigger: str = "daemon") -> list[dict]:
     flush_bot_notes(client)
     clear_bot_notes()
     hub.report("inheritance", warnings=recurring_tasks.inherit_warnings())
+    try:
+        hub.report("properties", warnings=property_warnings(client) + recurring_tasks.property_warnings(skip=set(_data_source_configs)))
+    except Exception as e:
+        logger.warning(f"Property check failed: {e}")
     if trigger.startswith("daily"):
         hub.check_unapplied(client)  # safety net; a startup or apply pass has just read the rows
     hub.record_governance(failures, trigger)

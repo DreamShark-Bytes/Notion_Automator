@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -56,11 +57,17 @@ _WARNING_HOURS = 24                  # a recreation Warning clears by itself aft
 
 # Row the bot adds to an empty config data source, as a worked example. Its Status is set explicitly to an option that is not Active (see pick_inactive_status), so the data source's default can never start it.
 _EXAMPLE_ROW_NAME = "Automator"
+_ROW_NOTE_OTHER_PAGE = (
+    "If you wish to use a different page as the config page, remote into the server, stop the daemon, and set the "
+    "`automator_config_page_id` key in config_hub_state.toml to the page ID of the page you want to use."
+)
+_ROW_NOTE_TRASH = "please check your Trash to get its contents (to copy them, restore that page first)"
 _EXAMPLE_ROW_INTRO = (
     "Notion Automator reads the TOML code block below when this row's Status is Active. "
     "Put the data source IDs of your task databases in it (Notion app: open the data source, three-dots menu "
     "(top right) > More > Developer > Copy data source ID). Remove the leading # to switch a line or block on. "
-    "The bot never edits the code block; it reports problems in the Errors and Warnings columns."
+    "The bot never edits the code block; it reports problems in the Errors and Warnings columns. "
+    f"{_ROW_NOTE_OTHER_PAGE} For help see the Wiki pages that came with the Notion template you copied."
 )
 _EXAMPLE_TOML = """\
 # One [[property_automations]] block per task data source.
@@ -128,6 +135,8 @@ _now = time.monotonic                  # replaced in tests
 _started_at: datetime = datetime.now().astimezone()
 _app_version: str = ""
 _max_recreations: int = DEFAULT_MAX_RECREATIONS
+_MISSING_RETRY_SECONDS = 300           # a missing config row is looked into again after this long, not at every poll
+_missing_check_at: float | None = None # monotonic time of the last look at a missing row (None while the row is present)
 _NO_BASELINE = object()
 _baseline = _NO_BASELINE   # Config Version seen by the first read after a recreation (or restart); a later change clears the message
 
@@ -407,10 +416,22 @@ def _spans(text: str, base: dict) -> list[tuple[str, dict, str | None]]:
     return out
 
 
-def _entry_spans(number: int, source: str, message: str, color: str) -> list[tuple[str, dict, str | None]]:
-    """One numbered line: "N. [source] header: text". The source is colored, the header (text up to the first
-    ": ") is bold and underlined, key words are bold."""
-    spans: list[tuple[str, dict, str | None]] = [(f"{number}. ", {}, None), (f"[{source}]", {"color": color}, None), (" ", {}, None)]
+# The [source] tag of a message is colored by its source, so a reader can tell the groups apart. Red and orange are
+# not used: the Errors and Warnings columns already carry severity. Known sources have a fixed color (no two the
+# same); any other source gets one from a stable hash of its name, so a color never changes between polls.
+_SOURCE_COLORS = {"config": "blue", "config-edit": "purple", "config.toml": "gray", "inheritance": "green",
+                  "properties": "pink", "governance": "brown", "recreation": "yellow"}
+_SOURCE_PALETTE = ("blue", "green", "purple", "pink", "brown", "yellow", "gray")
+
+
+def _source_color(source: str) -> str:
+    return _SOURCE_COLORS.get(source) or _SOURCE_PALETTE[zlib.crc32(source.encode("utf-8")) % len(_SOURCE_PALETTE)]
+
+
+def _entry_spans(number: int, source: str, message: str) -> list[tuple[str, dict, str | None]]:
+    """One numbered line: "N. [source] header: text". The source is colored by its name, the header (text up to
+    the first ": ") is bold and underlined, key words are bold."""
+    spans: list[tuple[str, dict, str | None]] = [(f"{number}. ", {}, None), (f"[{source}]", {"color": _source_color(source)}, None), (" ", {}, None)]
     split = message.find(": ")
     if 0 < split <= _HEADER_MAX:
         spans += _spans(message[:split], {"bold": True, "underline": True})
@@ -445,7 +466,7 @@ def _to_rich_text(spans) -> list[dict]:
     return out
 
 
-def _message_column(entries: list[tuple[str, str]], color: str) -> tuple[str, list[dict]]:
+def _message_column(entries: list[tuple[str, str]]) -> tuple[str, list[dict]]:
     """(plain text, rich_text objects) for the Errors or Warnings column from (source, message) pairs: a numbered
     list, "N. [source] header: text". It stays inside Notion's limits (2000 characters in one object, 100 objects
     in one property; _MESSAGE_LIMIT keeps the whole column short too): what does not fit is replaced by a last line
@@ -454,7 +475,7 @@ def _message_column(entries: list[tuple[str, str]], color: str) -> tuple[str, li
         return "", []
     lines: list[list[tuple[str, dict, str | None]]] = []
     for n, (source, message) in enumerate(entries, start=1):
-        spans = _entry_spans(n, source, message, color)
+        spans = _entry_spans(n, source, message)
         if len(_span_plain(spans)) > _MESSAGE_LIMIT - 40 or len(_merge(spans)) > _MAX_TEXT_OBJECTS - 2:
             plain = _span_plain(spans)
             spans = [((plain if len(plain) <= _MESSAGE_LIMIT - 40 else plain[:_MESSAGE_LIMIT - 41] + "…"), {}, None)]
@@ -877,8 +898,9 @@ def _recreate_row(client: "NotionClient", old_id: str) -> bool:
     links = ", ".join(f"[{'original' if i == 0 else 'recreation ' + str(i)}]({_page_link(c)})" for i, c in enumerate(chain))
     if stored is None:
         children = [
+            {"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rich_text(f"Previously Deleted Config Page: {links}")}},
             {"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rich_text(
-                f"The previous config row was deleted and no backup existed, so this is a blank example row. Earlier rows: {links}.")}},
+                f"The previous config row was deleted and no backup existed (the config was never applied), so this is a blank example row; {_ROW_NOTE_TRASH}.")}},
             {"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": _EXAMPLE_ROW_INTRO}}]}},
             {"object": "block", "type": "code", "code": {"language": "toml", "rich_text": [{"type": "text", "text": {"content": _EXAMPLE_TOML}}]}},
         ]
@@ -886,8 +908,10 @@ def _recreate_row(client: "NotionClient", old_id: str) -> bool:
                 f"not Active. Earlier rows: {links}. Fix: paste your config into the new row's code block, then set its Status to Active.")
     else:
         children = [
+            {"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rich_text(f"Previously Deleted Config Page: {links}")}},
             {"object": "block", "type": "paragraph", "paragraph": {"rich_text": _rich_text(
-                f"Reinstated from a backup after the previous row was deleted. Only the config below was copied; look at the earlier rows for anything else: {links}.")}},
+                f"Reinstated from a backup after the previous row was deleted. Only the last saved working config was copied into this page; {_ROW_NOTE_TRASH}. "
+                f"This page is the current active Config page. {_ROW_NOTE_OTHER_PAGE}")}},
             {"object": "block", "type": "code", "code": {"language": "toml", "rich_text": _chunks(stored)}},
         ]
         text = (f"Config row restored: the row was deleted and has been restored from the backup ({STORED_CONFIG_PATH}), Active. "
@@ -1011,8 +1035,8 @@ def flush(client: "NotionClient") -> None:
     for row in rows:
         mine = [(src, v) for (src, rid), v in sorted(_messages.items()) if _same_id(rid, row["id"])]
         wanted = {
-            "Errors":   _message_column([(src, m) for src, v in mine for m in v["errors"]], "red"),
-            "Warnings": _message_column([(src, m) for src, v in mine for m in v["warnings"]], "orange"),
+            "Errors":   _message_column([(src, m) for src, v in mine for m in v["errors"]]),
+            "Warnings": _message_column([(src, m) for src, v in mine for m in v["warnings"]]),
         }
         report_prop = row.get("properties", {}).get(_REPORT_PROP)
         if report_prop and report_prop.get("type") == "rich_text":
@@ -1163,13 +1187,16 @@ def poll_for_changes(
     if not _available:
         return snapshot, False
 
+    global _missing_check_at
     new_snapshot = dict(snapshot)
     needs_apply = False
     now = _now()
+    found = False
 
     for row in client.query_database(_config_ds_id):
         if not _is_own_config_row(row):
             continue
+        found = True
         row_id = row["id"]
         prev = snapshot.get(row_id)
         new_snapshot[row_id] = row
@@ -1221,6 +1248,16 @@ def poll_for_changes(
                         _edit_seen.pop(row_id, None)
         else:
             logger.info(f"Hub: Active config row {row_id} was edited and has settled — applying.")
+            needs_apply = True
+
+    if found:
+        _missing_check_at = None
+    elif _config_row_ids and (_missing_check_at is None or now - _missing_check_at >= _MISSING_RETRY_SECONDS):
+        # No config row at all: ask for a read, which recreates it if Notion says it is deleted. Looked into once per
+        # _MISSING_RETRY_SECONDS, and not at all once the recreation limit is used up (the row's message says so).
+        _missing_check_at = now
+        if _load_recreation()["count"] < _max_recreations:
+            logger.info("Hub: the Automator's config row is not in the config data source — checking whether it was deleted.")
             needs_apply = True
 
     flush(client)
@@ -1421,7 +1458,7 @@ def read_config(client: "NotionClient") -> dict | None:
     Only Active rows are applied; other tools' rows in the same data source are never read or written.
 
     A read that finds errors in an Active row never replaces a config that is already running for that row: the
-    last clean config stays (a Warning says so). An Error is raised only for a row with nothing loaded.
+    last clean config stays (an Error says so). An Error is raised only for a row with nothing loaded.
 
     Returns:
         {
@@ -1496,7 +1533,7 @@ def read_config(client: "NotionClient") -> dict | None:
         if keep_last:
             dbs, recurring = good
             retry = "set Config Version again" if mode == "ok" else "edit the row again"
-            msgs["warnings"].append(
+            msgs["errors"].append(
                 f"Apply failed: still running the config from Config Version {applied_before or 'none'}. "
                 f"Fix: correct the problems below, then {retry}."
             )
@@ -1508,7 +1545,7 @@ def read_config(client: "NotionClient") -> dict | None:
                     msgs["warnings"].append(backup_warning)
 
         for severity, message in problems:
-            as_error = severity == "error" and not keep_last
+            as_error = severity == "error"
             msgs["errors" if as_error else "warnings"].append(message)
             (logger.error if as_error else logger.warning)(f"Hub: config row '{row_name}': {message}")
 

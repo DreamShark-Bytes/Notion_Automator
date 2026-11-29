@@ -102,6 +102,7 @@ def ready(monkeypatch):
         monkeypatch.setattr(hub, name, {})
     monkeypatch.setattr(hub, "_dirty", False)
     monkeypatch.setattr(hub, "_version_zone", None)
+    monkeypatch.setattr(hub, "_missing_check_at", None)
     monkeypatch.setattr(hub, "_settle_seconds", 0)  # edits count as settled at once; the settle delay has its own tests
 
 
@@ -510,7 +511,7 @@ def test_read_config_reports_a_missing_own_row(ready, caplog):
 
 
 def test_editing_another_tools_row_does_not_trigger_governance(ready):
-    assert _poll([_row("fuzzy", edited="t1")], [_row("fuzzy", edited="t2")])[1] is False
+    assert _poll([_row("r1"), _row("fuzzy", edited="t1")], [_row("r1"), _row("fuzzy", edited="t2")])[1] is False
 
 
 def test_build_snapshot_holds_only_the_automators_own_rows(ready):

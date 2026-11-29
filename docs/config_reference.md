@@ -67,7 +67,7 @@ A row may hold several `[[recurring_tasks]]` blocks. A data source is in exactly
 
 ## What the Report, Warnings and Errors say
 
-Each column is a numbered list, one message per line: `1. [source] header: text. Fix: what to do.` The source in brackets is colored (red in Errors, orange in Warnings), the header (the words before the first colon, such as `property_automations #1` or `recurring_tasks <definitions data source ID>`) is bold and underlined, and key words (config keys, `[[blocks]]` and quoted names) are bold. A check that finds several names reports them in one message. Notion allows 100 text objects in one column value, so a long list ends with a line `(N more, see the log)`; the log always has every message.
+Each column is a numbered list, one message per line: `1. [source] header: text. Fix: what to do.` The source in brackets has its own color (each source always has the same one, so you can tell the groups apart at a glance; red and orange are not used, because the two columns already say how serious a message is), the header (the words before the first colon, such as `property_automations #1` or `recurring_tasks <definitions data source ID>`) is bold and underlined, and key words (config keys, `[[blocks]]` and quoted names) are bold. A check that finds several names reports them in one message. Notion allows 100 text objects in one column value, so a long list ends with a line `(N more, see the log)`; the log always has every message.
 
 | Source | Where it comes from |
 |---|---|
@@ -75,6 +75,7 @@ Each column is a numbered list, one message per line: `1. [source] header: text.
 | `[config-edit]` | The code block was edited but Config Version was not changed |
 | `[config.toml]` | A value in `config.toml` that could not be used |
 | `[governance]` | A governance pass failed |
+| `[properties]` | A property named in `property_automations` (or the closed-date column of a `recurring_tasks` pair) is not a column of its data source, or a column an automation writes (`First X`, `X Update Count`) does not exist |
 | `[inheritance]` | The copy settings name properties that are missing or cannot be copied |
 | `[recreation]` | The config row was deleted and a new one was created; it links every earlier row |
 

@@ -217,17 +217,17 @@ def test_becoming_active_needs_apply(ready):
 
 # ---- A failed apply keeps the last good config ---------------------------------------
 
-def test_a_failed_apply_keeps_the_running_config_and_warns(ready):
+def test_a_failed_apply_keeps_the_running_config_and_is_an_error(ready):
     _load(_vrow(version=V1))
     client = _client_with((_vrow(version=V2), "[[property_automations\n"))
     cfg = hub.read_config(client)
     assert [d["data_source_id"] for d in cfg["databases"]] == [TASKS]   # the config from V1 still runs
     hub.flush(client)
     written = _written(client)
-    assert "Invalid TOML" in written["Warnings"] and "still running the config from Config Version" in written["Warnings"]
-    assert written.get("Errors", "") == ""                                 # nothing is stopped, so no Error
+    assert "Invalid TOML" in written["Errors"] and "still running the config from Config Version" in written["Errors"]
+    assert written.get("Warnings", "") == ""                               # the user's 2026-11-28 rule: a broken config is an Error even while the old one runs
     assert hub._report_lines[("config", "r1")].startswith("🔴 Config: apply failed, still running version " + hub._format_version(V1))
-    assert hub._messages[("config", "r1")]["errors"] == []
+    assert hub._messages[("config", "r1")]["warnings"] == []
     # The failed version is remembered, so the next poll does not retry until Config Version changes again.
     assert _poll([_vrow(version=V2)], [_vrow(version=V2)])[1] is False
 
@@ -294,11 +294,11 @@ def test_a_failed_flush_is_retried(ready):
 
 def test_long_messages_end_with_a_visible_marker():
     messages = [f"message number {i} " + "x" * 200 for i in range(20)]
-    text, _ = hub._message_column([("config", m) for m in messages], "red")
+    text, _ = hub._message_column([("config", m) for m in messages])
     assert len(text) <= 1900 and text.endswith("more, see the log)")
     assert text.startswith("1. [config] message number 0 ")
-    assert hub._message_column([("config", "short")], "red")[0] == "1. [config] short"
-    assert hub._message_column([("config", "y" * 5000)], "red")[0].endswith("…")
+    assert hub._message_column([("config", "short")])[0] == "1. [config] short"
+    assert hub._message_column([("config", "y" * 5000)])[0].endswith("…")
 
 
 def test_report_lines_are_written_in_order_when_the_column_exists(ready):
@@ -370,8 +370,8 @@ def test_an_empty_code_block_never_replaces_a_running_config(ready):
     cfg = hub.read_config(client)
     assert [d["data_source_id"] for d in cfg["databases"]] == [TASKS]
     hub.flush(client)
-    assert "The code block is empty" in _written(client)["Warnings"]
-    assert _written(client).get("Errors", "") == ""
+    assert "The code block is empty" in _written(client)["Errors"]
+    assert _written(client).get("Warnings", "") == ""
 
 
 def test_a_comment_only_block_is_a_warning_that_nothing_runs(ready):

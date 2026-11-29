@@ -235,6 +235,23 @@ def inherit_warnings() -> list[str]:
     return out
 
 
+def property_warnings(skip: set[str] = frozenset()) -> list[str]:
+    """Warnings for an active pair whose closed-date column is not in the tasks data source (a pair whose schema is
+    not loaded yet is skipped). Period counting needs it. Tasks data sources in `skip` (those with a
+    [[property_automations]] block, whose own check names the column) are left out so a problem is shown once."""
+    out: list[str] = []
+    for pair in _rtd_pairs:
+        types = pair.get("_task_types")
+        if not types or pair["tasks_data_source_id"].replace("-", "").lower() in skip:
+            continue
+        label = f"recurring_tasks {pair['definitions_data_source_id']}"
+        closed = pair.get("closed_date_field", "Closed Date")
+        if closed not in types:
+            out.append(f"{label}: closed_date_property: '{closed}' is not a property of the tasks data source, so periods cannot be counted. "
+                       "Fix: add a Date column with that name, or add a [[property_automations]] block for the tasks data source with closed_date_property set to your column.")
+    return out
+
+
 def _filter_optional(props: dict, pair: dict) -> dict:
     """Remove optional task fields not present in the task database schema.
 

@@ -95,10 +95,10 @@ Edit the code block, then tell the program to load it by setting **Config Versio
 What the program tells you, in the row:
 
 - **Report**: one line for the app version and when it started, then one each for config.toml problems (only when there are any), the last config read and the last governance pass. A yellow line means look at Warnings; a red line means look at Errors.
-- **Warnings**: something is wrong but a working config is still running (for example an edit you have not applied, or an apply that failed).
-- **Errors**: the program has no valid config loaded for the row, so nothing from it is running.
+- **Warnings**: something is wrong but the config still does what it can (for example an edit you have not applied, or a property name that is not a column).
+- **Errors**: the config has a problem it cannot work around: it did not load, or an apply failed and the last working config keeps running (the first message then says so).
 
-If you delete the row by accident, the program creates a new one from its saved copy of your last applied config (`config_automations.toml`) and says so in Warnings, with a link to the old row. See the README, "If the config row is deleted".
+If you delete the row by accident, the program creates a new one from its saved copy of your last applied config (`config_automations.toml`) and says so in Warnings, with a link to the old row. It notices within a few minutes of the deletion, without a restart. See the README, "If the config row is deleted".
 
 To pause everything a row controls, set its Status to anything other than **Active**. Set it back to **Active** to resume. No restart is needed for any of this.
 

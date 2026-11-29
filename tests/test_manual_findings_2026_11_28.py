@@ -1,0 +1,165 @@
+"""
+Tests for the second round of manual-testing findings (2026-11-28, STATUS.md "Manual test findings 2026-11-28").
+
+  1. A property named in [[property_automations]] that is not a column gives a Warning (it used to be skipped silently).
+  2. Deleting the config row is noticed by the poll within a few minutes, with no restart and no governance pass.
+  3. A failed apply (the last working config keeps running) is an Error, not a Warning.
+  4. Each message source has its own tag color (no red or orange, the same color every time).
+"""
+import pytest
+
+import automations
+import hub
+from tests.test_hub_recreate import LiveClient, OLD, _state  # noqa: F401  (deleted_row's base class)
+from tests.test_hub_reader import CFG, TASKS, TASKS_BLOCK, _client_with, _row, ready  # noqa: F401
+from tests.test_hub_versions import V1, V2, _load, _vrow
+
+
+# ---- 1. property names that are not columns ---------------------------------------------------
+
+class SchemaClient:
+    def __init__(self, columns):
+        self.columns = columns
+
+    def get_schema(self, ds_id):
+        return {"properties": {name: {"type": kind} for name, kind in self.columns.items()}}
+
+
+@pytest.fixture
+def registered(monkeypatch):
+    monkeypatch.setattr(automations, "_data_source_configs", {})
+    monkeypatch.setattr(automations, "_schema_cache", {})
+
+    def register(**cfg):
+        automations.register_data_source(TASKS, {"data_source_id": TASKS, "closed_date_field": None, "reopen_count_field": None,
+                                                 "first_value_fields": [], "update_count_fields": [], **cfg})
+    return register
+
+
+def test_a_closed_date_property_that_is_not_a_column_is_a_warning(registered):
+    registered(closed_date_field="Done On", reopen_count_field="Reopens")
+    out = automations.property_warnings(SchemaClient({"Name": "title", "Done On": "date"}))
+    assert len(out) == 1
+    assert out[0].startswith(f"property_automations {TASKS}: reopen_count_property: 'Reopens' is not a property")
+    assert "Fix:" in out[0]
+
+
+def test_several_missing_names_in_one_list_are_one_message(registered):
+    registered(first_value_fields=["Due Date", "Start", "End"])
+    out = automations.property_warnings(SchemaClient({"Name": "title"}))
+    assert len(out) == 1 and "'Due Date', 'Start', 'End' are not properties" in out[0]
+
+
+def test_a_missing_derived_column_is_named_so_the_user_can_add_it(registered):
+    registered(first_value_fields=["Due Date"], update_count_fields=["Due Date", "Status"])
+    columns = {"Due Date": "date", "Status": "status", "First Due Date": "date", "Due Date Update Count": "number"}
+    out = automations.property_warnings(SchemaClient(columns))
+    assert len(out) == 1
+    assert out[0].startswith(f"property_automations {TASKS}: update_count_properties: the column 'Status Update Count' does not exist")
+
+
+def test_nothing_is_reported_when_every_name_is_a_column(registered):
+    registered(closed_date_field="Done On", first_value_fields=["Due Date"])
+    columns = {"Done On": "date", "Due Date": "date", "First Due Date": "date"}
+    assert automations.property_warnings(SchemaClient(columns)) == []
+
+
+def test_a_data_source_whose_schema_cannot_be_read_is_skipped(registered):
+    registered(closed_date_field="Done On")
+
+    class Broken:
+        def get_schema(self, ds_id):
+            raise RuntimeError("no access")
+    assert automations.property_warnings(Broken()) == []
+
+
+def test_the_schema_is_read_fresh_so_a_column_added_since_counts(registered):
+    registered(closed_date_field="Done On")
+    assert automations.property_warnings(SchemaClient({"Name": "title"}))
+    assert automations.property_warnings(SchemaClient({"Name": "title", "Done On": "date"})) == []
+
+
+# ---- 2. a deleted config row is noticed by the poll --------------------------------------------
+
+@pytest.fixture
+def deleted_row(ready, monkeypatch):
+    monkeypatch.setattr(hub, "_config_row_ids", [OLD])
+    monkeypatch.setattr(hub, "_max_recreations", 2)
+    monkeypatch.setattr(hub, "_baseline", hub._NO_BASELINE)
+    clock = [1000.0]
+    monkeypatch.setattr(hub, "_now", lambda: clock[0])
+    client = LiveClient(rows={CFG: []})
+    client.clock = clock
+    return client
+
+
+def test_the_poll_asks_for_a_read_when_the_config_row_is_gone(deleted_row):
+    _, needs_apply = hub.poll_for_changes(deleted_row, {})
+    assert needs_apply is True
+
+
+def test_that_read_creates_the_new_row(deleted_row):
+    hub._write_stored_config(TASKS_BLOCK)
+    assert hub.poll_for_changes(deleted_row, {})[1] is True
+    cfg = hub.read_config(deleted_row)
+    assert len(deleted_row.created) == 1 and [d["data_source_id"] for d in cfg["databases"]] == [TASKS]
+
+
+def test_a_row_that_stays_missing_is_looked_into_only_every_five_minutes(deleted_row):
+    assert hub.poll_for_changes(deleted_row, {})[1] is True
+    assert hub.poll_for_changes(deleted_row, {})[1] is False
+    deleted_row.clock[0] += hub._MISSING_RETRY_SECONDS - 1
+    assert hub.poll_for_changes(deleted_row, {})[1] is False
+    deleted_row.clock[0] += 2
+    assert hub.poll_for_changes(deleted_row, {})[1] is True
+
+
+def test_no_read_is_asked_for_once_the_recreation_limit_is_used_up(deleted_row, monkeypatch):
+    monkeypatch.setattr(hub, "_load_recreation", lambda: {"count": 2, "chain": [], "warning_level": "", "warning_text": "", "warned_at": ""})
+    assert hub.poll_for_changes(deleted_row, {})[1] is False
+
+
+def test_a_present_row_resets_the_wait(deleted_row):
+    hub.poll_for_changes(deleted_row, {})
+    deleted_row.rows[CFG] = [_row(OLD)]
+    hub.poll_for_changes(deleted_row, {})
+    assert hub._missing_check_at is None
+
+
+# ---- 3. a failed apply is an Error ----------------------------------------------------------------
+
+def test_a_failed_apply_and_its_problems_are_errors_while_the_old_config_runs(ready):
+    _load(_vrow(version=V1))
+    client = _client_with((_vrow(version=V2), "[[property_automations\n"))
+    hub.read_config(client)
+    errors = hub._messages[("config", "r1")]["errors"]
+    assert any(m.startswith("Apply failed: still running") for m in errors) and any("Invalid TOML" in m for m in errors)
+    assert hub._messages[("config", "r1")]["warnings"] == []
+
+
+# ---- 4. a color per source --------------------------------------------------------------------------
+
+SOURCES = ("config", "config-edit", "config.toml", "inheritance", "properties", "governance", "recreation")
+
+
+def test_every_known_source_has_its_own_color():
+    colors = [hub._source_color(s) for s in SOURCES]
+    assert len(set(colors)) == len(SOURCES)
+
+
+def test_no_source_is_red_or_orange_because_the_columns_already_say_how_serious_it_is():
+    assert not {hub._source_color(s) for s in SOURCES + ("rtd:Habits", "x")} & {"red", "orange", "default"}
+
+
+def test_an_unknown_source_gets_the_same_color_every_time():
+    assert hub._source_color("rtd:Habits") == hub._source_color("rtd:Habits")
+
+
+def test_the_tags_in_one_column_are_written_with_their_own_colors(ready):
+    client = _client_with((_row("r1"), TASKS_BLOCK))
+    hub.report("config", warnings=["a: x."])
+    hub.report("inheritance", warnings=["b: y."])
+    hub.flush(client)
+    segments = [p for pid, p in client.updates if pid == "r1" and "Warnings" in p][-1]["Warnings"]["rich_text"]
+    color = {s["text"]["content"]: s.get("annotations", {}).get("color") for s in segments}
+    assert color["[config]"] != color["[inheritance]"] and None not in (color["[config]"], color["[inheritance]"])

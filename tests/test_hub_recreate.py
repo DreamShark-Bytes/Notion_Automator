@@ -73,9 +73,12 @@ def test_a_deleted_row_is_restored_active_from_the_stored_copy_and_read_in_the_s
     cfg = hub.read_config(deleted_row)
     (ds, props, _), = deleted_row.created
     assert props["Status"] == {"status": {"name": "Active"}}
-    note, code = deleted_row.appended[0][1]
-    assert "Reinstated from a backup" in note["paragraph"]["rich_text"][0]["text"]["content"]
-    assert note["paragraph"]["rich_text"][1]["text"]["link"]["url"] == "https://www.notion.so/" + OLD
+    previous, note, code = deleted_row.appended[0][1]
+    assert previous["paragraph"]["rich_text"][0]["text"]["content"] == "Previously Deleted Config Page: "
+    assert previous["paragraph"]["rich_text"][1]["text"]["link"]["url"] == "https://www.notion.so/" + OLD
+    note_text = note["paragraph"]["rich_text"][0]["text"]["content"]
+    assert "Reinstated from a backup" in note_text and "check your Trash" in note_text
+    assert "This page is the current active Config page" in note_text and "automator_config_page_id" in note_text
     assert "".join(t["text"]["content"] for t in code["code"]["rich_text"]) == "# comment\n" + TASKS_BLOCK
     assert [d["data_source_id"] for d in cfg["databases"]] == [TASKS]      # the restored config is applied at once
     assert hub._config_row_ids == ["new-0"]
@@ -98,7 +101,7 @@ def test_a_long_stored_config_is_split_into_rich_text_pieces_and_read_back_whole
     text = "# " + "x" * 4500 + "\n" + TASKS_BLOCK
     hub._write_stored_config(text)
     hub.read_config(deleted_row)
-    code = deleted_row.appended[0][1][1]["code"]["rich_text"]
+    code = deleted_row.appended[0][1][2]["code"]["rich_text"]
     assert len(code) >= 3 and all(len(t["text"]["content"]) <= 2000 for t in code)
     assert hub._read_row_toml(deleted_row, "new-0")[0] == text
 

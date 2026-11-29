@@ -87,6 +87,44 @@ def _get_schema(client: "NotionClient", data_source_id: str) -> dict[str, str]:
     return _schema_cache[key]
 
 
+def _quoted(names: list[str]) -> str:
+    return ", ".join(f"'{n}'" for n in names)
+
+
+def property_warnings(client: "NotionClient") -> list[str]:
+    """Warnings for names in the registered [[property_automations]] blocks that are not columns of the data source:
+    the property the config names, and the columns the automations write ("First X", "X Update Count"). Without
+    them the automation does nothing, so it is a Warning that names the key. One message per setting. A data
+    source whose schema cannot be read is skipped. The schema is read fresh so a column added since the last pass counts."""
+    out: list[str] = []
+    for ds_id, cfg in _data_source_configs.items():
+        _schema_cache.pop(ds_id, None)
+        schema = _get_schema(client, ds_id)
+        if not schema:
+            continue
+        label = f"property_automations {cfg.get('data_source_id') or ds_id}"
+        for key, field in (("closed_date_property", cfg.get("closed_date_field")), ("reopen_count_property", cfg.get("reopen_count_field"))):
+            if field and field not in schema:
+                out.append(f"{label}: {key}: '{field}' is not a property of this data source, so it is not used. "
+                           "Fix: correct the name to match a column, or remove the line.")
+        for key, fields, derived in (("first_value_properties", cfg.get("first_value_fields") or [], "First {}"),
+                                     ("update_count_properties", cfg.get("update_count_fields") or [], "{} Update Count")):
+            missing = [f for f in fields if f not in schema]
+            if missing:
+                subject = f"'{missing[0]}' is not a property" if len(missing) == 1 else f"{_quoted(missing)} are not properties"
+                out.append(f"{label}: {key}: {subject} of this data source, so {'it is' if len(missing) == 1 else 'they are'} not used. "
+                           "Fix: correct the name to match a column, or remove it from the list.")
+            no_column = [(f, derived.format(f)) for f in fields if f in schema and derived.format(f) not in schema]
+            if no_column:
+                names = _quoted([c for _, c in no_column])
+                what = "the column" if len(no_column) == 1 else "the columns"
+                out.append(f"{label}: {key}: {what} {names} {'does' if len(no_column) == 1 else 'do'} not exist, so "
+                           f"{_quoted([f for f, _ in no_column])} {'is' if len(no_column) == 1 else 'are'} not tracked. "
+                           f"Fix: add {'a column' if len(no_column) == 1 else 'columns'} with {'that exact name' if len(no_column) == 1 else 'those exact names'}, "
+                           "or remove the name from the list.")
+    return out
+
+
 # ------------------------------------------------------------------ #
 #  Field value helpers for generic tracking
 # ------------------------------------------------------------------ #

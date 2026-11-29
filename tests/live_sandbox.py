@@ -217,14 +217,14 @@ def scenario_apply_cycle(client, page_id: str, created: list, res: Results) -> N
     hub.flush(client)
     current = _own_row(client, cfg_ds)
     res.check(config is not None and len(config["databases"]) == 1, "a broken edit keeps the last good config running")
-    res.check("Apply failed: still running" in hub._get_prop_text(current, "Warnings") and hub._get_prop_text(current, "Errors") == "",
-              "the broken edit shows as a Warning and Errors stays empty")
+    res.check("Apply failed: still running" in hub._get_prop_text(current, "Errors"),
+              "the broken edit shows as an Error that says the last config is still running")
 
     _set_text_block(client, code_id, _tasks_toml(tasks_ds))
     client.update_page_properties(row["id"], _version(2))
     hub.read_config(client)
     hub.flush(client)
-    res.check(hub._get_prop_text(_own_row(client, cfg_ds), "Warnings") == "", "fixing it and setting a newer Config Version clears the Warning")
+    res.check(hub._get_prop_text(_own_row(client, cfg_ds), "Errors") == "", "fixing it and setting a newer Config Version clears the Error")
 
     schema = client.get_schema(cfg_ds)["properties"]["Status"]["status"]
     paused = hub.pick_inactive_status(schema)
