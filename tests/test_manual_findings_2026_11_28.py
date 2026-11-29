@@ -9,6 +9,7 @@ Tests for the second round of manual-testing findings (2026-11-28, STATUS.md "Ma
 import pytest
 
 import automations
+import daemon
 import hub
 from tests.test_hub_recreate import LiveClient, OLD, _state  # noqa: F401  (deleted_row's base class)
 from tests.test_hub_reader import CFG, TASKS, TASKS_BLOCK, _client_with, _row, ready  # noqa: F401
@@ -139,7 +140,7 @@ def test_a_failed_apply_and_its_problems_are_errors_while_the_old_config_runs(re
 
 # ---- 4. a color per source --------------------------------------------------------------------------
 
-SOURCES = ("config", "config-edit", "config.toml", "inheritance", "properties", "governance", "recreation")
+SOURCES = ("config", "config-edit", "config.toml", "inheritance", "properties", "governance", "recreation", "poll")
 
 
 def test_every_known_source_has_its_own_color():
@@ -163,3 +164,56 @@ def test_the_tags_in_one_column_are_written_with_their_own_colors(ready):
     segments = [p for pid, p in client.updates if pid == "r1" and "Warnings" in p][-1]["Warnings"]["rich_text"]
     color = {s["text"]["content"]: s.get("annotations", {}).get("color") for s in segments}
     assert color["[config]"] != color["[inheritance]"] and None not in (color["[config]"], color["[inheritance]"])
+
+
+# ---- 5. polling problems show on the config row ---------------------------------------------------
+
+class PollClient:
+    def __init__(self, pages=None, fail_query=False):
+        self.pages, self.fail_query = pages or [], fail_query
+
+    def query_database(self, ds_id, filter_payload=None):
+        if self.fail_query:
+            raise RuntimeError("401 unauthorized")
+        return self.pages
+
+    def update_page_properties(self, page_id, updates):
+        raise RuntimeError("write refused")
+
+
+@pytest.fixture
+def poll_errors(ready, monkeypatch):
+    monkeypatch.setattr(daemon, "_poll_errors", {})
+    return lambda: hub._messages.get(("poll", "r1"), {}).get("errors", [])
+
+
+def test_a_failed_query_is_shown_as_an_error_and_clears_when_the_next_poll_works(poll_errors):
+    daemon.poll_database(PollClient(fail_query=True), TASKS, {}, "2026-01-01T00:00:00.000Z")
+    assert len(poll_errors()) == 1 and poll_errors()[0].startswith(f"poll {TASKS}: could not read the data source: 401 unauthorized")
+    assert "Fix:" in poll_errors()[0]
+    daemon.poll_database(PollClient(), TASKS, {}, "2026-01-01T00:00:00.000Z")
+    assert poll_errors() == []
+
+
+def test_an_automation_that_fails_on_many_pages_is_one_message_with_the_count(poll_errors, monkeypatch):
+    def broken(client, page, prev):
+        raise ValueError("boom")
+    monkeypatch.setattr(daemon, "AUTOMATIONS", [broken])
+    pages = [{"id": f"p{i}", "last_edited_time": "t", "properties": {}} for i in range(3)]
+    daemon.poll_database(PollClient(pages), TASKS, {}, "2026-01-01T00:00:00.000Z")
+    assert len(poll_errors()) == 1
+    assert "automation 'broken' failed on page p0: boom" in poll_errors()[0] and poll_errors()[0].endswith("(3 pages)")
+
+
+def test_a_refused_write_is_shown(poll_errors, monkeypatch):
+    monkeypatch.setattr(daemon, "AUTOMATIONS", [lambda client, page, prev: {"Done": {"checkbox": True}}])
+    daemon.poll_database(PollClient([{"id": "p1", "last_edited_time": "t", "properties": {}}]), TASKS, {}, "2026-01-01T00:00:00.000Z")
+    assert any("could not write to page p1: write refused" in m for m in poll_errors())
+
+
+def test_problems_of_two_data_sources_are_both_shown_and_one_clears_alone(poll_errors):
+    daemon.poll_database(PollClient(fail_query=True), TASKS, {}, "t")
+    daemon.poll_database(PollClient(fail_query=True), "b" * 32, {}, "t")
+    assert len(poll_errors()) == 2
+    daemon.poll_database(PollClient(), TASKS, {}, "t")
+    assert len(poll_errors()) == 1 and "b" * 32 in poll_errors()[0]

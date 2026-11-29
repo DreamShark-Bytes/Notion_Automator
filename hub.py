@@ -420,7 +420,7 @@ def _spans(text: str, base: dict) -> list[tuple[str, dict, str | None]]:
 # not used: the Errors and Warnings columns already carry severity. Known sources have a fixed color (no two the
 # same); any other source gets one from a stable hash of its name, so a color never changes between polls.
 _SOURCE_COLORS = {"config": "blue", "config-edit": "purple", "config.toml": "gray", "inheritance": "green",
-                  "properties": "pink", "governance": "brown", "recreation": "yellow"}
+                  "properties": "pink", "governance": "brown", "recreation": "yellow", "poll": "blue_background"}
 _SOURCE_PALETTE = ("blue", "green", "purple", "pink", "brown", "yellow", "gray")
 
 

@@ -186,6 +186,30 @@ def _init_pass_on_pages(
                 snapshots[new_data_source_id][new_page["id"]] = _strip_files(new_page)
 
 
+_poll_errors: dict[str, list[str]] = {}   # data source ID -> its current polling problems, shown on the config row
+
+
+def _note_problem(problems: dict[str, list], kind: str, text: str) -> None:
+    """Remember one polling problem of a kind (first text wins) and how many times it happened in this pass."""
+    if kind in problems:
+        problems[kind][1] += 1
+    else:
+        problems[kind] = [text, 1]
+
+
+def _set_poll_errors(data_source_id: str, problems: dict[str, list]) -> None:
+    """Show the polling problems of a data source on the Automator's config row (source `poll`; an empty pass clears
+    them). One message per kind of problem, however many pages it hit. Nothing is written to Notion here: the next
+    Hub flush writes only if the text changed."""
+    label = f"poll {data_source_id}"
+    messages = [f"{label}: {text}" + (f" ({count} pages)" if count > 1 else "") for text, count in problems.values()]
+    if messages:
+        _poll_errors[data_source_id] = messages
+    else:
+        _poll_errors.pop(data_source_id, None)
+    hub.report("poll", errors=[m for ms in _poll_errors.values() for m in ms])
+
+
 def run_automations_init_pass(client: NotionClient, data_source_id: str) -> dict[str, dict]:
     """
     Fetch every page in a data source, run all AUTOMATIONS in init mode, and
@@ -201,20 +225,24 @@ def run_automations_init_pass(client: NotionClient, data_source_id: str) -> dict
     first poll are detected correctly.
     """
     logger.info(f"Running automations init pass for data source {data_source_id} ...")
+    problems: dict[str, list] = {}
     try:
         pages = client.query_database(data_source_id)
     except Exception as e:
         logger.error(f"Failed to run automations init pass for {data_source_id}: {e}")
+        _note_problem(problems, "query", f"could not read the data source: {e}. Fix: check that the integration is shared with it; it is tried again at the next poll.")
+        _set_poll_errors(data_source_id, problems)
         return {}
 
     snapshot: dict[str, dict] = {}
     for page in pages:
-        post_edit_page, created = run_automations_on_page(client, page, page)
+        post_edit_page, created = run_automations_on_page(client, page, page, problems)
         final = post_edit_page if post_edit_page is not None else page
         snapshot[final["id"]] = _strip_files(final)
         for new_page in created:  # will be empty during init pass, but handled for safety
             snapshot[new_page["id"]] = _strip_files(new_page)
 
+    _set_poll_errors(data_source_id, problems)
     logger.info(f"  → Automations init pass complete ({len(pages)} page(s)).")
     return snapshot
 
@@ -230,7 +258,7 @@ def _with_updates(page: dict, updates: dict) -> dict:
 
 
 def run_automations_on_page(
-    client: NotionClient, page: dict, prev_page: dict | None
+    client: NotionClient, page: dict, prev_page: dict | None, problems: dict[str, list] | None = None
 ) -> tuple[dict | None, list[dict]]:
     """Run all registered automations for a single page and apply updates.
 
@@ -266,6 +294,9 @@ def run_automations_on_page(
                     previous = current   # the init pass compares a page with itself; keep it that way
         except Exception as e:
             logger.error(f"Automation '{fn.__name__}' failed on page {page['id']}: {e}")
+            if problems is not None:
+                _note_problem(problems, f"automation {fn.__name__}",
+                              f"automation '{fn.__name__}' failed on page {page['id']}: {e}. Fix: see the log; it is tried again when the page changes.")
 
     post_edit_page: dict | None = None
     if updates:
@@ -274,6 +305,8 @@ def run_automations_on_page(
             post_edit_page = client.update_page_properties(page["id"], updates)
         except Exception as e:
             logger.error(f"Failed to update page {page['id']}: {e}")
+            if problems is not None:
+                _note_problem(problems, "update", f"could not write to page {page['id']}: {e}. Fix: see the log; it is tried again when the page changes.")
 
     return post_edit_page, created_pages
 
@@ -288,10 +321,13 @@ def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str,
         "timestamp": "last_edited_time",
         "last_edited_time": {"on_or_after": since},
     }
+    problems: dict[str, list] = {}
     try:
         pages = client.query_database(data_source_id, filter_payload=filter_payload)
     except Exception as e:
         logger.error(f"Failed to query data source {data_source_id}: {e}")
+        _note_problem(problems, "query", f"could not read the data source: {e}. Fix: check that the integration is shared with it; it is tried again at the next poll.")
+        _set_poll_errors(data_source_id, problems)
         return snapshot
 
     new_snapshot = dict(snapshot)  # preserve baseline for pages not returned this poll
@@ -312,7 +348,7 @@ def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str,
                 continue
             logger.debug(f"Page {page_id}: same last_edited_time but content changed — processing")
 
-        post_edit_page, created = run_automations_on_page(client, page, prev_page)
+        post_edit_page, created = run_automations_on_page(client, page, prev_page, problems)
         # Use the post-edit page (returned by the API after bot writes) as the snapshot
         # entry so the next poll's prev_page reflects what the bot left, not the pre-poll
         # state. Only genuine user changes after the bot's writes will appear as diffs.
@@ -321,11 +357,12 @@ def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str,
         for new_page in created:
             # Run init pass immediately on bot-created pages so fields like Reopen Count
             # and Due Date Update Count are populated in this cycle, not deferred to the next poll.
-            post_init, _ = run_automations_on_page(client, new_page, new_page)
+            post_init, _ = run_automations_on_page(client, new_page, new_page, problems)
             init_final = post_init if post_init is not None else new_page
             new_snapshot[init_final["id"]] = _strip_files(init_final)
             logger.info(f"Snapshot: added bot-created page {init_final['id']} (init pass complete).")
 
+    _set_poll_errors(data_source_id, problems)
     if pages:
         logger.info(f"  → {len(pages)} changed page(s) processed.")
     else:
@@ -440,6 +477,8 @@ def apply_config(
     ]
 
     clear_data_sources()
+    _poll_errors.clear()
+    hub.report("poll")
     for db in databases:
         register_data_source(db["data_source_id"], db)
     wanted = list(dict.fromkeys(db["data_source_id"] for db in databases))

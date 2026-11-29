@@ -36,7 +36,7 @@ Copy [`config_secrets_example.toml` (project folder)](../config_secrets_example.
 
 The data source is where your configuration lives: one row per config, with the settings written as TOML in a code block in the row's page body. You create it yourself; the program never creates it.
 
-1. Duplicate the template page (link to be added with the first release). If you build it by hand, create a database with these columns:
+1. Create a database with these columns (there is no template for it yet):
 
 | Column | Type | Needed |
 |---|---|---|

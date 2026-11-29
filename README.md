@@ -130,7 +130,7 @@ New install? `docs/initial_setup.md` walks through it in order. A commented exam
 
 The Hub lets you change behavior in Notion instead of editing `config.toml`. It is one Notion data source, which you create yourself (the bot never creates it, so it also never needs a parent page):
 
-1. **Duplicate the template** (a Notion page with the data source already set up; link to be added with the first release). If you cannot use the template, create the data source by hand with the columns below.
+1. **Create the data source by hand** with the columns below (there is no template for it yet).
 2. Share it with your integration (Notion: `...` > Connections).
 3. Copy the data source ID (Notion app: open the data source, three-dots menu top right > More > Developer > Copy data source ID) into `config.toml` as `config_hub_data_source_id`.
 4. Start the daemon. The data source may be shared with other tools: the Automator only ever reads and writes its own row. It finds it by the page ID saved in `config_hub_state.toml` (`automator_config_page_id`), then by the default name `Automator`; if neither matches it creates one. The new config row is created without a Status, so it is inert until you set it to `Active`. Edit the TOML in its code block, then set Status to `Active`. You can rename the row once the ID is saved. To make the Automator use a different row of the data source, stop the daemon, put that row's page ID (the 32 characters at the end of its link) in `config_hub_state.toml` as `automator_config_page_id`, and start the daemon; the row the bot creates says this in its first paragraph. To pause the Automator, set the row's Status to anything but `Active`.
