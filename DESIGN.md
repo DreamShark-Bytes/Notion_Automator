@@ -5,6 +5,93 @@
 
 ---
 
+## Quick Reference
+
+_Orientation only. Use `grep -n "^## " DESIGN.md` for full TOC with line numbers. Read specific sections with `Read offset/limit`._
+
+**What it does:** Polling daemon that reads Notion databases, applies rule-based automations on changed pages, and writes results back to Notion. No local database — write-back only.
+
+**Components:**
+
+| Module | Role |
+|---|---|
+| `daemon.py` | Orchestrator — poll loop, startup, governance cron |
+| `notion_api.py` | Thin REST wrapper (from Notion_API package — never call REST directly) |
+| `recurring_tasks.py` | All recurring task logic + shared helpers |
+| `automations.py` | AUTOMATIONS and GOVERNANCE registries |
+| `bot_notes.py` | Bot Notes accumulator (flushed after each governance run) |
+| `hub.py` | Configuration Hub — in progress (feature/automation-hub branch) |
+
+**Design principles (never re-debated per feature):**
+- Minimum surprise — bot never takes an action the user wouldn't expect
+- Least-destructive — inform > archive > cancel > delete
+- Consequential decisions go to the user via Bot Notes, not silent bot action
+- Bot-managed fields (Period Key, Occurrence #, Closed Date, Bot Notes) are owned exclusively by the bot — user edits are overwritten on next poll
+
+**Key decisions (one line each):**
+- Period membership always derived from dates (Due Date / Closed Date), never from stored Period Key
+- Cleanup uses `archive_page()`, never Cancellation — Cancellation triggers re-creation
+- Deleted/archived task → bot creates replacement + Bot Note; user decides whether to continue series
+- `auto_recurring_tasks` must remain last in AUTOMATIONS registry
+- RTD Type empty/None → skip silently; unrecognized → WARNING; no default type applied
+- Hub owns behavioral config; config.toml keeps token/IDs/poll_interval/week_start/day_start_hour
+- `config.toml` remains a supported developer escape hatch: it owns operational/workspace settings and may also carry ad hoc or experimental automation configuration. The Configuration Hub is the promoted, user-friendly configuration surface once a feature has a stable schema; Hub adoption must not make short-lived developer experiments require Hub schema changes.
+
+### Configuration and automation extensibility
+
+The Configuration Hub is not intended to replace the extension model. A developer adds an automation in code following the existing registries (`AUTOMATIONS` for per-page behavior and `GOVERNANCE` for cross-page behavior), then may expose stable user-facing settings in the Hub. The implementation should remain useful before that Hub integration exists: experimental or project-specific settings may be read from `config.toml`, with clear defaults and validation. Once an automation's configuration is stable and intended for non-technical users, its supported settings should be represented by typed Hub properties rather than an opaque JSON/TOML blob.
+
+> **Direction changed 2026-11-13 (not yet implemented):** the user decided Hub configuration will be one config database with a TOML code block in each row's page body, validated by code, with problems reported in the row's Warnings and Errors columns. The sentence above and the typed-column Hub layout are superseded once that is built. See PLANNED.md "Configuration Hub" > "Redesign". This note is removed and the decision log updated at implementation.
+
+This gives the project two deliberate configuration tiers:
+
+1. **`config.toml`** — required workspace identity and operational settings (token, database IDs, Hub page ID, polling interval, week start, and day-start hour), plus an allowed fallback for developer-owned or ad hoc automation settings. File changes that affect daemon initialization require a restart.
+2. **Configuration Hub** — the preferred interface for stable behavioral configuration, validation, health reporting, and runtime changes that the daemon explicitly supports.
+
+Hub configuration takes precedence when a feature has a defined Hub schema. A feature that has no Hub integration may continue to use its documented `config.toml` section. The daemon must not silently merge conflicting values; precedence and fallback behavior must be documented per feature.
+
+### Cross-datasource relationship automations
+
+Cross-datasource automation is a separate design track, not an implicit extension of the current per-database automation flags. A rule may use an actual Relation path, but it must also support an explicit query against another configured database when no Relation property exists. Candidate examples include:
+
+- when a task becomes Complete, close an open linked Timebox session and stamp its close date/time;
+- when a parent task becomes Complete, optionally close linked child tasks.
+- when an Application page receives an Applied Date, find the open `Apply to Jobs` recurring task whose Due Date matches today or a configured period, then close the task without requiring the user to open the Task database.
+
+The likely configuration model is a dedicated **Relationship Automations** Hub data source, analogous to RTD Config: one row per rule, with source database/property, trigger transition, target database, relation path or relation-free match predicate, target selection/filter/sort, and one or more actions. The rule must explicitly state whether a child action mirrors the parent's state or applies a named target state; destructive propagation should require an opt-in policy and should produce Bot Notes/audit information.
+
+The general execution model is **source event → target query → target mutation**. For relation-free matching, the target query should combine a stable recurring-definition ID (preferably the Task page's Recurring Series relation), an open-status predicate, and a Due Date period predicate. A Pursuit relation may provide useful context, but it should not be the primary identity when the automation is specifically intended for one RTD. Visible names may be shown in the Hub for usability, but IDs should be the durable identity wherever available.
+
+An RTD is designed to maintain **one open task at a time by default**, but users may intentionally override that behavior by opening or creating additional tasks. The RTD relation therefore identifies a series, not a unique task. Multiple open task pages may legitimately share the same RTD, particularly with multi-occurrence cadences or manual duplicates. The safe default is therefore **unique match required**: zero matches or multiple matches produce no automatic write and instead create a Bot Note or relationship-rule warning for user resolution. Choosing the nearest Due Date or acting on all matches must be explicit opt-in behavior.
+
+Do not make the first version an arbitrary JSON/TOML interpreter. Prefer a typed library of triggers, selectors, and actions, with validation against live schemas. A structured escape hatch may be added later for developer experiments, but it must be isolated from the stable Hub rows and must not permit unrestricted writes by accident. The design still needs to settle cycle prevention, previous-state detection, relationship traversal, target filtering/sorting, batching, permissions, and failure/retry behavior.
+
+Notion's own database automation terminology is a useful conceptual reference—trigger → action—but this project should use its own implementation and configuration vocabulary. Notion database automations currently support multiple triggers/actions, editing pages in another database, and variables derived from a trigger page, but they cannot be triggered by another database automation; these constraints are relevant when deciding which cross-datasource behavior belongs in Notion versus this daemon. See the official [Notion database automations documentation](https://www.notion.com/help/database-automations).
+
+### Hub layout and multiple data sources
+
+Notion now supports multiple data sources in one database, including linked sources, and can display views from different sources as tabs. That is a presentation/convenience feature, not a reason to collapse the Hub's logical configuration tables into one source. Keep Task Databases, RTD Config, Hub Status, and any future Relationship Automations as distinct data sources with distinct schemas. They may be surfaced together through a Hub page, linked views, or tabs.
+
+If sources are hidden behind tabs or nested pages, the setup must make their ownership and deletion risk obvious. The daemon should cache and validate source IDs, detect missing/trashed sources, and provide a recovery path rather than recreating a replacement silently.
+
+**Section map:**
+
+| Section | Line | Content |
+|---|---|---|
+| §1 Purpose | ~18 | What the daemon does |
+| §1.1 Design Principles | ~26 | Governing rules |
+| §2 Architecture | ~40 | Diagram + startup sequence + CLI flags |
+| §3 Components | ~60 | daemon.py, notion_api.py, recurring_tasks.py, automations.py, bot_notes.py |
+| §4 In-Memory Snapshot | ~225 | Snapshot structure and behavior |
+| §5 Governance System | ~245 | GOVERNANCE registry, cron, Bot Notes flush |
+| §6 Current Automations | ~261 | auto_closed_date, auto_recurring_tasks detail |
+| §7 Recurring Tasks | ~343 | Full design: cadences, period detection, RTD fields, governance |
+| §8 Adding Automation | ~593 | How to add a new automation function |
+| §9 Known Limitations | ~606 | Documented constraints |
+| §10 Decision Log | ~616 | Resolved decisions — never re-litigate |
+
+---
+
 ## 1. Purpose
 
 Notion Automator is a background daemon that watches one or more Notion databases and applies rule-based automations whenever pages change. It runs on a schedule, compares each page against a stored snapshot of its previous state, and writes property updates back to Notion.
@@ -354,7 +441,7 @@ The definitions database is created manually by the user (see README §6). Autom
 | Period                 | Select                 | `Day`, `Week`, `Month`, `Year`. **Bad Habit: used for Instance # reset cadence only — no effect on due dates or cadence limits.**                                                                                                                                                            |
 | Anchor Day             | Number                 | Mon=1 … Sun=7 for weekly; 1–31 for monthly (overflows to last day of month); 1–365 for yearly (day of year, overflows to Dec 31). **Bad Habit: ignored.**                                                                                                                                    |
 | Anchor Time            | Text                   | e.g. `13:00`; blank = no specific time. **Bad Habit: ignored.**                                                                                                                                                                                                                              |
-| Grace Period (days)    | Number                 | Responsibilities only — auto-cancelled this many days past due. Blank = 0 (cancel on the day governance first sees it overdue). Use `Do Not Autoclose` to suppress cancellation entirely. **Bad Habit: ignored.**                                                                            |
+| Grace Period (days)    | Number                 | Responsibilities: auto-cancelled this many days past due. Habits: rolled forward to the current period this many days past due (never cancelled). Blank = 0 (acts on the first logical day after the due date). Use `Do Not Autoclose` to suppress cancellation entirely. **Bad Habit: ignored.**                                                                            |
 | Do Not Autoclose       | Checkbox               | Default: False. When True, suppresses grace-period auto-cancellation for this RTD regardless of Type or Grace Period value. Intended for Responsibilities the user never wants auto-cancelled.                                                                                               |
 | Tasks Done This Period | Number                 | **Bot-managed display field.** Incremented by the bot each time a task closes in the current period. Reset to 0 by the governance cron at period boundary. User should not edit. **Bad Habit and Unlimited: not tracked.**                                                                   |
 | Current Period         | Date (start + end)     | **Bot-managed display field.** Updated by the governance cron to show the current period's date range (e.g. Apr 1 → Apr 30). **Bad Habit and Unlimited: not tracked.**                                                                                                                       |
@@ -434,13 +521,13 @@ Governance automations initialize the excluded fields correctly on the new task.
 
 #### Task type behaviour
 
-**Habits** — can be missed. Without a grace period, an overdue task stays open indefinitely. No auto-cancellation ever.
+**Habits** — can be missed. A Habit is never cancelled. When it is overdue by the same day rule as a Responsibility (below; blank Grace Period = 0) governance rolls the same task forward to the current period (new Due Date, Occurrence # 1, `Due Date Update Count` 0, `First Due Date` cleared, Period Key) instead of cancelling it. A Habit still inside its Grace Period lingers where it is, untouched, exactly like a Responsibility: it does not cover the current period, so governance still creates the current period's task (several open tasks are acceptable; the user removes extras).
 
 **Bad Habits** — tracks incidents of behavior the user wants to reduce. No due dates, no grace period, no anchor settings, no cadence type or limit. `Period` is used for Instance # reset cadence only — it gives the user at-a-glance context (e.g. "picked my nose 4 times this week"). Instance # resets to 1 at each period boundary the same as other types. A closed task represents one logged incident; the bot immediately creates a new open task ready for the next. Note: users may want a custom status option (e.g. "Logged") in the Complete group rather than "Done" — this is a Notion configuration choice, not a bot concern.
 
 **Responsibilities** — commitments that should be called out when missed. If `Do Not Autoclose` is False and `Grace Period (days)` is set, the bot cancels the task when `now() > due date end (or start) + Grace Period (days)` and `Ignore Grace Period (Recurring Task)` on the task is False. Cancellation triggers normal next-task creation. If `Do Not Autoclose` is True, the task stays open indefinitely like a Habit — the user handles closure manually.
 
-Grace period evaluation is **cron-only** — it runs in a GOVERNANCE function at startup and the daily governance cron, never during the regular poll loop. This gives the user the full day to adjust details (including Due Date) before the bot intervenes. A Due Date change naturally shifts the window: `now() > new_due_date + grace_period` is re-evaluated at the next cron run. No special event handling for Due Date changes.
+Grace period evaluation runs in a GOVERNANCE function (startup, config applied, RTD activated and the daily governance cron), never during the regular poll loop. It compares **days, not clock times** (2026-11-28): a task is overdue when the current logical day (shifted by `day_start_hour`) is more than `Grace Period` days after the logical day of its Due Date (the end of a range, else the start; a Due Date without a time is its own logical day). A task due today at 06:00 is never cancelled by a midday run, only by the first run of the next logical day, so a restart cannot cancel a task the user still has the day to finish. Blank Grace Period = 0. The same check triggers the Habit roll-forward (above) with the same Grace Period. The roll-forward runs before the step that creates a task when none covers the current period, so an overdue Habit's existing page, with anything the user added to it, is reused and no new task is made for it. A Due Date change naturally shifts the window: `now() > new_due_date + grace_period` is re-evaluated at the next cron run. No special event handling for Due Date changes.
 
 **Grace period cap when grace period exceeds the period length:**
 
@@ -613,13 +700,13 @@ Resolved design decisions. Each entry states the rule and the reason so future c
 - `emoji` and `external` icon types are copied. `file` type (Notion-hosted uploads) is skipped — the hosted URL is not reliably writable via API.
 - If the RTD has no icon, the task is created without one (no change to current behavior).
 - Icon is passed via the `icon` param added to `create_page` in `notion_api.py`. Applied to both the primary create call and the fallback retry (no inherited fields).
-- Always-on; not config-controlled. Configurable field inheritance belongs in the Automation Hub.
+- Always-on; not config-controlled. Configurable field inheritance belongs in the Configuration Hub.
 
 **[RTD optional field defaults] Empty or unrecognized RTD field values use safe defaults rather than erroring.**
 - `Type` empty, `"None"`, or unrecognized → skip the RTD silently (debug log for empty/"None"; WARNING for unrecognized values). No default type is applied — an unconfigured RTD creates no tasks until Type is set.
 - `Anchor Time` empty → no time constraint; Due Date is a date range covering the full period.
 - `Anchor Day` empty → full period range. (Previously produced an end-of-period anchor for non-Day periods; changed to full range for consistency with the Due Date Sort formula pattern.)
-- `Grace Period` empty or None → treat as 0 (cancel on due date, no buffer).
+- `Grace Period` empty or None → treat as 0 (cancelled by the first run on the logical day after the due date, no buffer).
 - `Anchor Time` set without `Anchor Day` on non-Day periods → Anchor Time is ignored, full period range returned, WARNING logged. Anchor Time is only meaningful paired with an Anchor Day target day.
 - All three Type guard sites in `recurring_tasks.py` apply this behavior: `_create_next_task`, `run_recurring_governance`, and the init block of `auto_recurring_tasks`.
 
@@ -744,7 +831,7 @@ Resolved design decisions. Each entry states the rule and the reason so future c
 - Period label convention: the period key uses the calendar date of the logical day start. A period key of "2026-05-29" covers midnight May 29 + day_start_hour through midnight May 30 + day_start_hour (exclusive). For default day_start_hour=3: "2026-05-29" covers 3am May 29 – 2:59am May 30.
 - Extreme circadian case (e.g. active 6pm–11am): set `day_start_hour` to shortly after waking (e.g. 14 for 2pm). The period label will be the calendar date of waking, not sleeping. Users should reframe tasks as belonging to the day they woke up in.
 
-**[Q6] Grace period auto-close is evaluated by the governance cron only — not during the regular poll loop.**
+**[Q6] Grace period auto-close is evaluated by governance only — not during the regular poll loop.** (2026-11-28: the check compares logical days, not clock times, so a startup run mid-day no longer cancels a task due earlier that day; see Responsibilities above. An earlier version compared exact times, which cancelled such a task at a mid-day restart and gave it a Closed Date before its own day.)
 - Reason: the user may be mid-edit when the condition becomes true. Firing within 60 seconds would cancel a task the user is actively working on. The cron gives the full day to react.
 - Implementation: moves from `auto_recurring_tasks` (AUTOMATIONS) to a dedicated GOVERNANCE function.
 - Due Date changes require no special handling — the cron re-evaluates `now() > due_date + grace_period` at the next run. Moving the due date forward extends the window naturally; moving it to the past brings the condition forward. Same logic either way.
@@ -758,7 +845,7 @@ Resolved design decisions. Each entry states the rule and the reason so future c
 - Governance drift-corrects Period Key, Occurrence #, and Period Target on all tasks in the current and future periods on every pass. An RTD config change is fully reflected after the next startup, governance cron, or RTD activation trigger — no `--reconcile` needed for current/future tasks.
 - Historical closed tasks (periods before the current period) are not corrected by normal governance. Use `--reconcile` if historical records also need correction.
 - Due Dates on existing open tasks are not rewritten — only newly created tasks get Due Dates computed from the new settings. An open task may retain a Due Date from the old period granularity; it will close normally and the replacement task will have the correct Due Date.
-- **Workaround for immediate application:** set RTD Status → inactive, wait one poll cycle, set back to Active. The Status → Active transition triggers an immediate governance run. A dedicated Force Governance checkbox on the Automation Hub is planned — see PLANNED.md.
+- **Workaround for immediate application:** set RTD Status → inactive, wait one poll cycle, set back to Active. The Status → Active transition triggers an immediate governance run. A dedicated Force Governance checkbox on the Configuration Hub is planned — see PLANNED.md.
 
 **[Instance #] Assigned by COUNT of existing tasks, not MAX+1.**
 - Reason: MAX+1 creates gaps or inflated numbers if a user edits Instance # values directly. COUNT of related tasks for this RTD in the current period is resilient to user edits — the value of Instance # on existing tasks is irrelevant, only the count matters.
@@ -809,6 +896,23 @@ Resolved design decisions. Each entry states the rule and the reason so future c
 - Fix: removed the `NON_COMPLETION_STATUSES` guard. The duplicate guard in `_create_next_task` (which queries fresh tasks and skips if an open task already exists for the target period) prevents double-creation when governance already created a replacement in the same pass.
 
 ### Bug Fixes & Code Changes
+
+**[Network failures] A failed read never loses work; three layers retry.**
+- Reason (prod log 2026-12-03: read timeouts and connection resets): a failed data source query used to advance the poll pointer, a failed governance fetch was only logged and the day's pass was marked done, and a failed automation or write on a page was dropped with the change that triggered it. Issue #11 is the first.
+- Poll pointer: `poll_data_sources` moves a data source's `last_polled` only when its query succeeded (as the RTD poll already did). The next poll asks for the same window; the existing same-timestamp-and-content check absorbs the overlap.
+- Governance: a failed read, write or task creation inside `run_recurring_governance` is a governance problem (`recurring_tasks.governance_problems()`): an Error on the config row, no `Last verified time`, and a retry of the whole pass after `GOVERNANCE_RETRY_SECONDS` (300), at most `GOVERNANCE_MAX_RETRIES` (3) times, then the next trigger (daily cron, config change, RTD activation). A pass is safe to run again.
+- Pages: `poll_database` keeps a retry list per data source (`RuntimeState.page_retries`) of pages whose automation raised or whose write was refused, with the previous snapshot entry they were compared with, and runs them again at the next poll, `PAGE_RETRY_MAX` (3) times at most. A page edited again meanwhile runs once with its fresh content and the stored previous entry. A pass that already created pages is never retried (no duplicates).
+- Contract for automation authors (also in AI_AGENT_INSTRUCTIONS.md and docs/create_your_own_automations.md): raise on failure, never swallow; be safe to run twice on the same (page, previous page) pair.
+- Not built (PLANNED.md "Network Failure Resilience"): POST read retries and a connect/read timeout split in Notion_API, a retry of a timed-out page of a paginated query.
+
+**[No default template] Creating a recurring task without a default template falls back to no template.**
+- Reason: found by the live sandbox 2026-12-03. The bot always asked Notion for the data source's default template; a data source without one answers `400 No default template is configured for this data source. Please specify a template_id or use type 'none'.` and no recurring task could be created. `_create_next_task` now retries once with `{"type": "none"}` when it sees that message. Creation errors also carry Notion's own message (`_error_text`), because a bare "400 Bad Request" says nothing.
+
+**[Habit grace period, issue #10] A Habit rolls forward on the trigger Responsibilities use for auto-cancel.**
+- Rule: overdue by the logical-day rule with Grace Period (blank = 0); then the existing roll-forward (user decision 2026-12-03: the Habit design stays as it is, only the trigger changes). It is tested in `tests/test_habit_grace.py`.
+- A Habit lingering in its grace period is left untouched and does not cover the current period (same as a Responsibility, user rule 2026-12-03): a task is created for the current period. When the old one later rolls to the current period, two tasks may be open; that is accepted.
+- User decision 2026-12-03: when the user changes a definition's Period, Cadence Type or N Cadence, a period can suddenly hold more open tasks than its quota (or several open tasks). The bot never cancels, archives or merges them; the user removes the extras. The bot only stops creating tasks for a period that already has its quota or an open task.
+- Edge, unverified: a Habit with `Exactly N per period` whose Anchor Day passed inside the period is rolled with Occurrence # reset to 1; the governance Occurrence # correction pass is expected to renumber it.
 
 **[Z16] Post-edit snapshot: `run_automations_on_page` stores the post-write page as `prev_page` for the next poll.**
 - Reason: before this fix, the snapshot stored the pre-edit page state. On the next poll, the bot's own writes appeared as "user changes" and could trigger spurious re-runs of change-detection automations.

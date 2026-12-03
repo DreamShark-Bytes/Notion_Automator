@@ -1,8 +1,43 @@
 # Notion Automator Configuration
 # Run: python daemon.py
 
-# Your Notion integration token (Settings → Integrations → New integration)
-token = "ntn_your_token_here"
+# Your Notion integration token is NOT stored in this file. Put it in config_secrets.toml next to this file
+# (copy config_secrets_example.toml; README: "Where the token goes").
+# Deprecated fallback (the daemon logs a warning): put it here instead.
+# token = "ntn_your_token_here"
+
+# Optional: Notion API version sent with every request. Default: "2026-03-11".
+# Requires Notion_API v1.4.0 or later. Older: "2025-09-03" (databases became data sources) and
+# "2022-06-28" (the original version; breaks if a database gains a second data source).
+# Upgrade guides: https://developers.notion.com/guides/get-started/upgrade-guide-2025-09-03
+#                 https://developers.notion.com/guides/get-started/upgrade-guide-2026-03-11
+# notion_version = "2026-03-11"
+
+# Optional: the Configuration Hub, where behavior is configured in Notion instead of below
+# (README: "Setting up the Configuration Hub"). If config_hub_data_source_id is not set, the daemon reads
+# the config_automations.toml file next to this one (see the end of this file).
+#
+# Data source IDs, not database IDs: in the Notion app open the data source, three-dots (top right),
+# More, Developer, Copy data source ID. Share the data source with your integration.
+# The data source where config rows live (one row per config, TOML in the row's page body). The bot adds
+# an inert example row if it has none of its own. A row acts only while its Status is Active; set it to
+# anything else to pause it.
+# config_hub_data_source_id = "your-config-data-source-id"
+
+# Seconds a config row must stay unchanged before the bot acts on an edit, so it does not react while you are
+# still typing. It sets how long the "edited, not applied" Warning waits, and (without a Config Version column)
+# when an edit is applied. Default 300 (5 minutes).
+# hub_settle_seconds = 300
+
+# How many times in a row the bot recreates its config row after it is deleted (restored from the backup copy
+# config_automations.toml, which the bot writes after each clean apply). After that it stops until a restart, so a
+# loop that keeps deleting the row cannot create pages forever. Default 2.
+# hub_max_recreations = 2
+
+# Optional, for the live check you run by hand (tests/live_sandbox.py, never run automatically): the page that is
+# dedicated to throwaway test data. Put a callout at its top that says so; the script never edits it. Its token,
+# `sandbox_token`, goes in config_secrets.toml and must differ from the normal token.
+# sandbox_page_id = "your-sandbox-page-id"
 
 # Seconds between polls (applies to all databases)
 poll_interval = 60
@@ -18,36 +53,8 @@ day_start_hour = 3
 # Accepts any full day name: "Sunday", "Monday", … "Saturday".
 week_start = "Sunday"
 
-# Statuses that represent a failed or abandoned attempt rather than a true completion.
-# The bot uses this list to decide whether a closed recurring task should trigger
-# creation of the next one (non-completion = retry; completion = advance).
-# Case-insensitive. If absent, falls back to a built-in list covering common
-# variations of "cancelled", "skipped", etc.
-non_completion_statuses = ["Cancelled", "Skipped", "Missed", "Ignored", "Abandoned", "Purchased", "Bought"]
-
-# Task databases to watch. Each [[databases]] block is one database.
-# Flags control which automations are active for that database (absent = disabled).
-[[databases]]
-id                  = "your-database-id-here"
-closed_date         = true   # stamp Closed Date on close; clear on reopen (required for recurring tasks)
-reopen_count        = true   # increment Reopen Count on reopen (requires closed_date = true to be useful)
-
-# For each field listed here the bot stamps a "First [Field Name]" column with
-# the field's first observed non-empty value. The target column must exist in
-# the database with that exact name. Supported types: date, select, status,
-# number, rich_text, url, email, phone_number.
-first_value_fields  = ["Due Date"]
-
-# For each field listed here the bot increments a "[Field Name] Update Count"
-# number column each time the value changes. Date fields count only date-portion
-# changes; time-only changes are ignored.
-update_count_fields = ["Due Date"]
-
-# Add more [[databases]] blocks for additional task databases.
-
-# ── Recurring Tasks (optional) ────────────────────────────────────────────────
-# Remove or comment out this section to disable recurring task automation.
-[recurring_tasks]
-enabled = true
-definitions_db_id = "your-recurring-definitions-database-id-here"
-tasks_db_id = "your-main-tasks-database-id-here"
+# Which databases are automated, and the recurring task settings, are NOT set here. They are set in a Configuration
+# Hub config row (config_hub_data_source_id above) or, without a Hub, in a file named config_automations.toml next
+# to this one, written in the same format as a config row: see docs/config_row_example.toml. The old format
+# (the databases and recurring_tasks tables, and non_completion_statuses) is no longer read from this file; the
+# daemon stops with the converted text if it finds it (docs/upgrade_steps.md).

@@ -33,6 +33,7 @@ Notion's built-in automations are powerful but gated behind paid plans and limit
 - [Recurring Tasks](#recurring-tasks)
 - [Adding Your Own Automations](#adding-your-own-automations)
 - [Tuning Poll Interval](#tuning-poll-interval)
+- [Troubleshooting](#troubleshooting)
 - [How it compares to Notion's built-in automations](#how-it-compares-to-notions-built-in-automations)
 - [Usage Guide](#usage-guide)
 - [Updating](#updating)
@@ -95,6 +96,8 @@ venv\Scripts\pip install -r requirements.txt
 
 ### 4. Configure
 
+The three example files are in different folders: [`config_example.toml` (project folder)](config_example.toml) is the template for `config.toml`, [`config_secrets_example.toml` (project folder)](config_secrets_example.toml) is the template for the token file, and [`docs/config_row_example.toml` (docs folder)](docs/config_row_example.toml) is the commented example of a config row.
+
 **Linux:**
 ```bash
 cp config_example.toml config.toml
@@ -107,16 +110,88 @@ copy config_example.toml config.toml
 notepad config.toml
 ```
 
-At minimum, set your integration token and add one `[[databases]]` block for each database you want to automate:
+At minimum, set your integration token (see "Where the token goes" below) and say which databases to automate. That goes in a Configuration Hub config row (below) or, without a Hub, in a file named `config_automations.toml` next to `config.toml`, in the same format as a config row. One block for each data source you want to automate:
 
 ```toml
-token = "ntn_your_token_here"
-
-[[databases]]
-id = "your-database-id"
+[[property_automations]]
+data_source_id = "your-data-source-id"
 ```
 
-Enable individual features per database by adding flags to the block. See each feature section below for the exact flags.
+**Where the token goes.** The token lives in `config_secrets.toml`, next to `config.toml`, so the config file holds no secret and can be shared or read freely. Copy [`config_secrets_example.toml` (project folder)](config_secrets_example.toml) to `config_secrets.toml` and replace the placeholder (`token = "ntn_..."`). `config_secrets.toml` is gitignored. Restrict it so only you and the service can read it: on Linux `chmod 600 config_secrets.toml` (the daemon logs a warning if it is group- or world-readable); on Windows `install-service.ps1` runs `icacls` on it for you. The file is plain text on purpose: an unattended daemon has to be able to read it at boot, so an encryption key would have to sit next to it. To keep it elsewhere, start the daemon with `--secrets PATH`. There is no environment variable, because a stale one would silently override the file. At startup the log says where the token came from (`Notion token source: ...`; the value is never logged). If the daemon will not start, check the log: a missing token names the path it looked at, and a malformed file reports the line and column. Do not paste the token into a prompt or a command run through an AI assistant. A `token = "..."` line in `config.toml` still works as a deprecated fallback and logs a warning.
+
+Enable individual features per data source by adding keys to the block. See each feature section below for the exact keys, and `docs/config_reference.md` for every key.
+
+**Notion API version.** The daemon uses Notion API version `2026-03-11` by default. To use a different one, add `notion_version = "2025-09-03"` (or `"2022-06-28"`) to `config.toml`. Version differences are described in Notion's upgrade guides: [2025-09-03](https://developers.notion.com/guides/get-started/upgrade-guide-2025-09-03) (databases become data sources) and [2026-03-11](https://developers.notion.com/guides/get-started/upgrade-guide-2026-03-11) (`archived` becomes `in_trash`). The database IDs in `config.toml` keep working on the new versions as long as the database has a single data source. Requires `Notion_API` v1.4.0 or later (`pip install -r requirements.txt`).
+
+### Setting up the Configuration Hub (optional)
+
+New install? `docs/initial_setup.md` walks through it in order. A commented example of the code block with every key is in [`docs/config_row_example.toml` (docs folder)](docs/config_row_example.toml).
+
+**Starting without the Hub.** Leave `config_hub_data_source_id` out of `config.toml` and write the config in a file named `config_automations.toml` next to it, in the same format as a config row ([`docs/config_row_example.toml` (docs folder)](docs/config_row_example.toml)). Without the Hub there is no Report, Warnings or Errors in Notion: problems go to the log. The Hub is worth setting up once you want those and want to change behavior without editing files or restarting. The old `[[databases]]` and `[recurring_tasks]` entries in `config.toml` are no longer read: the daemon stops and prints the converted text to paste into a config row or `config_automations.toml` (`docs/upgrade_steps.md`).
+
+The Hub lets you change behavior in Notion instead of editing `config.toml`. It is one Notion data source, which you create yourself (the bot never creates it, so it also never needs a parent page):
+
+1. **Create the data source by hand** with the columns below (there is no template for it yet).
+2. Share it with your integration (Notion: `...` > Connections).
+3. Copy the data source ID (Notion app: open the data source, three-dots menu top right > More > Developer > Copy data source ID) into `config.toml` as `config_hub_data_source_id`.
+4. Start the daemon. The data source may be shared with other tools: the Automator only ever reads and writes its own row. It finds it by the page ID saved in `config_hub_state.toml` (`automator_config_page_id`), then by the default name `Automator`; if neither matches it creates one. The new config row is created without a Status, so it is inert until you set it to `Active`. Edit the TOML in its code block, then set Status to `Active`. You can rename the row once the ID is saved. To make the Automator use a different row of the data source, stop the daemon, put that row's page ID (the 32 characters at the end of its link) in `config_hub_state.toml` as `automator_config_page_id`, and start the daemon; the row the bot creates says this in its first paragraph. To pause the Automator, set the row's Status to anything but `Active`.
+
+**Config data source** (the Automator uses one row; other tools can keep theirs in the same data source):
+
+| Column | Type | Notes |
+|---|---|---|
+| Name | Title | Anything |
+| Status | Status | Needs an option named `Active`; any other options (for example `Inactive`) work. Only `Active` rows are applied |
+| Errors | Text | Bot-written. Cleared when resolved |
+| Warnings | Text | Bot-written. Cleared when resolved |
+| Last verified time | Date | Optional. You add it; the bot never creates it. After a governance pass with no failures, the bot sets it on each Active row that read without errors. An old date means the bot has not confirmed that row lately. Must be a Date property: Notion does not let the bot write a "Last edited time" property |
+| Config Version (Datetime) | Date | Optional. You add it, and only you set it: set it to now (by hand, or with an "Apply Config" button) when a changed config should be loaded. See "When the config is applied" below |
+| Report | Text | Optional. Bot-written, one line each for the app (`App: Version X, Started: time`, no emoji because it reports no status), a `config.toml` line when that file had problems, the last config read and the last governance pass; the config and governance lines start with an emoji (🟢 fine, 🟡 see Warnings or an edit is being waited on, 🔴 see Errors, ⚪ paused) and a time to the minute with its zone. Times are shown in the time zone of the Config Version value (so they follow the Notion time zone of whoever last set it; this machine's zone until a Config Version with a zone has been read); this is display only and never affects what counts as a changed config. Plain text for you to read; the bot never reads it back |
+
+The row's page body holds exactly one code block of TOML. The bot never edits it:
+
+```toml
+[[property_automations]]          # one block per task data source
+name = "tasks"
+data_source_id = "..."
+closed_date_property = "Closed Date"
+reopen_count_property = "Reopen Count"
+update_count_properties = ["Due Date"]
+first_value_properties = ["Due Date", "Status"]
+
+[[recurring_tasks]]               # one block per pair; a data source is in one block only
+definitions_data_source_id = "..."
+tasks_data_source_id = "..."
+inherit_include_properties = ["Priority", "Effort"]
+non_completion_statuses = ["Cancelled", "Skipped"]
+```
+
+Leave a key out to switch that feature off. Put `#` in front of every line of a block to switch the block off. Lists are arrays, so a property name may contain commas.
+
+**When the config is applied.** Only a row whose Status is `Active` runs. Whatever is running always equals exactly what the Active rows say, with no daemon restart:
+
+| What you do | What the bot does |
+|---|---|
+| Set Status to `Active` | Reads the code block, applies it, runs a governance pass |
+| Set Status to anything else | Stops everything from that row (its task data sources and recurring pairs) without reading the page. Edits made while it is paused are read when you set it back to `Active` |
+| Set Config Version (Datetime) to a different value (a newer time, or any other) | Reads the code block, applies it, runs a governance pass |
+| Edit the code block without changing Config Version | Nothing is applied. After the row has been unchanged for the settle time (default 5 minutes, `hub_settle_seconds` in `config.toml`) the bot compares the code block with what is running; if it differs, the Warnings column says "Edited but not applied" and why it would not apply (for example a TOML error with its line). Comment, spacing and key-order edits never warn |
+| No Config Version column | An edit is applied once the row has been unchanged for the settle time |
+| Start the daemon | Reads the code block once |
+
+The daily governance pass does not re-read the config, but it does compare each row's code block with what is running (the safety net behind the Warning above).
+
+**Apply Config button (optional, set up once in the Notion app).** The bot cannot create a button's action through the API, so add it by hand: add a Button property named `Apply Config`, give it the action "Edit property" > `Config Version (Datetime)` > set to "Now". After a change, press it. Leaving `Config Version (Datetime)` empty is allowed: the bot then only reads the row when it is activated or the daemon restarts, and warns that nothing will be applied by an edit.
+
+**A config with a problem never stops a working one.** If an apply finds an error (invalid TOML, a bad ID), the config that was already running stays, the Errors column says so (together with the problems), and the Report line reads `🔴 Config: apply failed, still running version ...`. Fix the code block and set Config Version again to retry. A row with nothing loaded (first activation, or a restart with a broken block) shows the same problems as Errors, without the "still running" line. Messages in Errors and Warnings start with their source in brackets (`[config]`, `[governance]`); a very long list ends with `(N more, see the log)`.
+
+**The stored copy, `config_automations.toml`.** After each apply that had no Errors, the bot writes the row's code block to `config_automations.toml` next to `config.toml`, exactly as you wrote it (comments and spacing included), under a header line that says the bot wrote it. It is used in two cases: the config row is deleted (below), and the Hub cannot be reached at startup after it has worked once (the daemon then runs from the copy and logs a warning). Do not edit it while the Hub is in use: the next apply overwrites it. If a file with that name exists that the bot did not write, the bot leaves it alone, puts a Warning on the row, and keeps no copy until you rename it.
+
+**If the config row is deleted.** The daemon notices (no restart needed): when the row has been missing for 5 minutes it asks Notion for the saved page. Until then the running config keeps working, and a row you restore from the Trash in that time is simply picked up again. Only if Notion says the page is gone or in the trash does the bot create a new row. If the page still exists elsewhere (moved to another data source) nothing is created and the log says where it is: move it back. The new row is restored from the stored copy and is `Active`, with a note above the code block that links the earlier row, or, if no copy exists (the config was never applied), a blank example row that is not Active. The Warnings column says what happened and links every earlier row of the chain; it clears after 24 hours, or when you set Config Version again. Setting Status to `On hold` stops the automations; deleting the row does not. At most 2 rows are created in a row (`hub_max_recreations` in `config.toml`, counted in `config_hub_state.toml`); the last one writes an Error that automatic recreation then stops until a restart, so a loop that keeps deleting the row cannot create pages forever.
+
+**Problems in `config.toml` itself.** A value the daemon cannot use (for example an unknown `week_start`, or `day_start_hour` that is not a number) falls back to its default and shows in Warnings as `[config.toml] ...`, with a Report line `🟡 config.toml: N warning(s), see Warnings`. A missing token or ID stops the daemon instead, and that is only in the log.
+
+**Upgrading from an earlier Hub setup.** There is no separate status data source or kill switch any more. Delete `status_data_source_id` from `config.toml` (the daemon logs a warning until you do) and set the config row's Status to anything but `Active` to pause the Automator. You can delete the old status data source in Notion. The bot drops `automator_status_page_id` from `config_hub_state.toml` on the next start.
 
 ### 5. Test It
 
@@ -199,6 +274,8 @@ Automatically stamps a **Closed Date** field when a task moves to the Done statu
 
 On daemon startup, any task already in Done without a Closed Date gets backfilled from its `last_edited_time`.
 
+A recurring task that the bot cancels when it is overdue gets a Closed Date at the last minute of the period it was due in: the minute before the next period starts at `day_start_hour` (02:59 the next morning when `day_start_hour` is 3), the same as the end of its Due Date range. Tasks cancelled by an earlier version keep their old 23:59 stamp.
+
 ### Notion setup
 
 Add a **Date** field named `Closed Date` to your task database.
@@ -206,9 +283,9 @@ Add a **Date** field named `Closed Date` to your task database.
 ### Config
 
 ```toml
-[[databases]]
-id          = "your-database-id"
-closed_date = true
+[[property_automations]]
+data_source_id       = "your-data-source-id"
+closed_date_property = "Closed Date"
 ```
 
 ---
@@ -228,10 +305,10 @@ Add a **Number** field named `Reopen Count` to your task database.
 ### Config
 
 ```toml
-[[databases]]
-id           = "your-database-id"
-closed_date  = true   # required
-reopen_count = true
+[[property_automations]]
+data_source_id        = "your-data-source-id"
+closed_date_property  = "Closed Date"      # required
+reopen_count_property = "Reopen Count"
 ```
 
 ---
@@ -268,10 +345,10 @@ Add only the columns you want. Missing columns are silently skipped.
 ### Config
 
 ```toml
-[[databases]]
-id                  = "your-database-id"
-first_value_fields  = ["Due Date"]
-update_count_fields = ["Due Date"]
+[[property_automations]]
+data_source_id          = "your-data-source-id"
+first_value_properties  = ["Due Date"]
+update_count_properties = ["Due Date"]
 ```
 
 ---
@@ -294,7 +371,7 @@ Create a new database in Notion with these fields:
 | Period              | Select    | `Day`, `Week`, `Month`, `Year`                                                                                                                           |
 | Anchor Day          | Number    | Mon=1 … Sun=7 for weekly; 1–31 for monthly (overflows to last day of month)                                                                              |
 | Anchor Time         | Text      | e.g. `13:00`; blank = no specific time                                                                                                                   |
-| Grace Period (days) | Number    | Responsibilities only — auto-cancelled this many days past due; blank = 1-day default; set 0 to cancel immediately after anchor time                     |
+| Grace Period (days) | Number    | Responsibilities: auto-cancelled when this many whole days have passed after the due date's day. Habits: rolled forward to the current period at the same point (never cancelled; a Habit inside its grace period stays where it is, like a Responsibility, and a task is still created for the current period). Blank = 0 (acts on the first run on the day after the due date). Times of day are ignored, so a task due today at 6am is never cancelled by a midday run |
 | Current Period      | Date      | Optional — bot writes the current period's start and end datetimes each governance pass; enables Notion formulas that filter tasks to the current period |
 | Notes               | Rich Text |                                                                                                                                                          |
 | Last Completed      | Rollup    | Max of `Closed Date` from related tasks                                                                                                                  |
@@ -316,54 +393,33 @@ Connect your integration to both databases (`...` menu → **Add connections**).
 
 ### Config
 
+In `config.toml` (global settings):
+
 ```toml
-# Global — controls when the logical day begins (affects all period calculations).
+# Controls when the logical day begins (affects all period calculations).
 # Times between midnight and this hour are attributed to the previous calendar day.
 # Also sets when the daily governance cron fires. Default: 3 (3am).
 day_start_hour = 3
 
-# Global — first day of the week. Affects weekly recurring task period boundaries.
+# First day of the week. Affects weekly recurring task period boundaries.
 # Default: "Sunday" (matches Notion). Use "Monday" for ISO/work-week convention.
 week_start = "Sunday"
-
-[[databases]]
-id          = "your-tasks-database-id"
-closed_date = true   # required for recurring task period logic
-
-[recurring_tasks]
-enabled           = true
-definitions_db_id = "your-definitions-database-id"
-tasks_db_id       = "your-tasks-database-id"
 ```
 
-### How it works
+In a config row's code block (or `config_automations.toml`):
 
-- **One open task per series at all times.** When a task is marked Done or Cancelled, the bot creates the next one automatically.
-- **Due dates** are calculated from Anchor Day and Anchor Time. Without an anchor, the due date is a range spanning the full period (e.g. April 1–30 for a monthly task).
-- **Habit Due Dates** — Habit tasks receive a Due Date spanning the full period, making them visible in Notion's Today and This Week calendar views. At each period boundary, governance rolls the open Habit task forward to the new period: the Due Date is updated, Occurrence # resets to 1, and any `First Due Date` / `Due Date Update Count` tracking fields are cleared so the new period starts fresh. Habits are never cancelled or archived for being "overdue" — they simply carry forward.
-- **Minimum N carry-over** — When a `Minimum N per period` task is still open at period end and the minimum was already met, governance carries it forward into the new period (updating Due Date, Period Key, and resetting Occurrence # to 1) instead of archiving it. The opportunity to do more than the minimum is preserved.
-- **Occurrence #** counts how many tasks have been created for the current period. Resets to 1 at each period boundary for all series types. Continues incrementing within a period for `Minimum N per period` and `Unlimited` cadences.
-- **Grace period** (Responsibilities only): if a task is still open more than N days past its due date, the bot cancels it and creates the next one.
-- **Startup governance**: on every daemon start, the bot checks that each Active series has exactly one open task for the current period. Zero → creates one. Multiple → logs a warning for manual resolution.
-- **Live monitoring**: the definitions database is polled alongside your task databases. Creating a new definition or toggling one to `Active` triggers governance within one poll cycle — no restart needed.
-- **Deleted tasks** are handled by governance — if a recurring task is deleted, the startup check detects the missing open task and creates a replacement.
+```toml
+[[property_automations]]
+data_source_id       = "your-tasks-data-source-id"
+closed_date_property = "Closed Date"      # required for recurring task period logic
 
-![Recurring Task Definitions database showing example series including a daily morning routine, weekly physical therapy, and screen time limit, each configured with Type (Habit, Responsibility, or Bad Habit), Cadence Type, Period, and Anchor Time.](assets/TouchedUp_RecurringTaskDefinitions2.png)
-
----
-
-## Adding Your Own Automations
-
-Open `automations.py`. Each automation is a plain Python function:
-
-```python
-def my_automation(client, page, prev_page) -> dict:
-    # page     — the current state of the Notion page
-    # prev_page — the state from the previous poll (or same as page on first sight)
-    # Return a dict of Notion property updates, or {} to skip
-    if some_condition:
-        return {"My Field": {"number": 42}}
-    return {}
+[[recurring_tasks]]
+definitions_data_source_id = "your-definitions-data-source-id"
+tasks_data_source_id       = "your-tasks-data-source-id"
+# What the next task copies from the closed one (default: nothing, and the definition's icon is copied):
+# inherit_include_properties = ["Priority", "Effort"]   # or "all" (a list is required even for one name)
+# inherit_exclude_properties = ["Notes"]                # only with "all"
+# inherit_icon               = true                     # false: tasks are created without the icon
 ```
 
 Then add it to the `AUTOMATIONS` list at the bottom of the file.
@@ -379,6 +435,12 @@ Set `poll_interval` in `config.toml` (applies to all databases).
 - **60s** (default) — good balance, ~1440 API calls/day per database
 - **30s** — more responsive, ~2880 calls/day
 - Notion's free tier rate limit is 3 requests/second — you won't come close.
+
+---
+
+## Troubleshooting
+
+Timeouts and dropped connections to Notion happen. The program retries what it can, and shows what it could not do on the config row. See [docs/troubleshooting.md](docs/troubleshooting.md) for what each message means and what to do: log lines such as `Read timed out` and `ConnectionResetError`, the `[poll]` and `[governance]` Errors, a recurring task that was not created, and start-up errors.
 
 ---
 
@@ -409,10 +471,16 @@ If all N repetitions of an activity happen at the same scheduled event (e.g. a w
 The system supports one Anchor Day per series definition. To track a recurring activity that happens on two specific days per week, create two separate definitions — one anchored to Tuesday, one to Thursday — each with `Once per period`. Using `Minimum 2 per period` with no anchor would give you a due date spanning the full period but would not enforce the specific days.
 
 **Applying RTD config changes immediately:**
-Changing an RTD's `Period`, `Cadence Type`, or `N Cadence` doesn't trigger governance right away — the change takes effect at the next daemon startup or daily governance cron. To apply it immediately without waiting: set the RTD's Status to inactive, wait one poll cycle (default 60s), then set it back to Active. The Status → Active transition triggers an immediate governance run that drift-corrects all affected tasks. A one-click Force Governance option is planned as part of the Automation Hub.
+Changing an RTD's `Period`, `Cadence Type`, or `N Cadence` doesn't trigger governance right away — the change takes effect at the next daemon startup or daily governance cron. To apply it immediately without waiting: set the RTD's Status to inactive, wait one poll cycle (default 60s), then set it back to Active. The Status → Active transition triggers an immediate governance run that drift-corrects all affected tasks. A one-click Force Governance option is planned as part of the Configuration Hub.
 
 **Protecting a customized Responsibility task from auto-cancellation:**
 If you edit a specific recurring task instance — renaming it, changing the due date, scoping it to a particular case — you may not want the grace period cron to cancel it on schedule. Check `Ignore Grace Period (Recurring Task)` directly on that task. The bot will skip it during every grace period evaluation for as long as it stays open. When you close it, the next task in the series is created fresh with the checkbox unchecked, so normal behavior resumes automatically.
+
+**Changing a definition's Period, Cadence Type or N Cadence:**
+A period can then hold more open tasks than its quota, or several open tasks at once. The bot does not cancel or delete them; delete or close the extras yourself. It only stops creating new tasks for a period that is already covered.
+
+**Grace Period on Habits:**
+A Habit is never cancelled, but it uses Grace Period too: once its due day plus the grace days have passed, the same task is rolled forward to the current period (new Due Date, `Occurrence #` 1, update counters reset). With a blank Grace Period that happens on the first run of the day after the due date, as before. With a Grace Period of 2 a Habit due Monday keeps its Monday date until Thursday's first run, and a task for each new period is still created meanwhile, exactly as for a Responsibility with a grace period (several open tasks are fine; delete extras yourself). Whatever you added to the task page stays, because it is the same page.
 
 **`Current Period` field — filtering tasks to the current period in Notion:**
 Add a `Current Period` Date field to your definitions database. Governance writes the current period's start and end datetimes to it on every governance pass. You can then use a Notion formula on your task pages to check whether a task's Due Date falls within the current period:
@@ -467,7 +535,7 @@ Developed in collaboration with [Claude Code](https://claude.ai/code) by Anthrop
 
 See `PLANNED.md` for full details.
 
-- **Automation Hub** — A single Notion page as the daemon's home base. Surfaces health, errors, and warnings; eventually replaces `config.toml` for behavioral settings that change frequently.
+- **Configuration Hub** (formerly "Automation Hub") — A set of Notion pages as the daemon's home base. Surfaces health, errors, and warnings; eventually replaces `config.toml` for behavioral settings that change frequently.
 - **Extended Cadence** — Support for cadences spanning multiple periods (bi-weekly, quarterly, etc.) with a simplified picker and a Custom mode.
 - **Notifications** — Outbound webhook support (Discord, Telegram) for alerts on governance events.
 - **Change Tracking** — Opt-in field change log with old/new values and timestamps, feeding into reporting tools.

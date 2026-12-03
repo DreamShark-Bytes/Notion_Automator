@@ -27,6 +27,7 @@ from recurring_tasks import (
     _now_local_iso,
     _parse_closed_dt,
     auto_recurring_tasks,
+    page_data_source_id,
     run_recurring_governance,
 )
 
@@ -40,50 +41,88 @@ if TYPE_CHECKING:
 #  Per-database automation config registry
 # ------------------------------------------------------------------ #
 
-_db_configs: dict[str, dict] = {}  # database_id -> [[databases]] config entry
+_data_source_configs: dict[str, dict] = {}  # data source ID (no dashes, lowercase) -> automation config entry
 
-# Tracks databases for which a due_date_tracking deprecation warning has fired,
-# so the warning appears once per database rather than on every page.
+# Tracks data sources for which a due_date_tracking deprecation warning has fired,
+# so the warning appears once per data source rather than on every page.
 _deprecation_warned: set[str] = set()
 
 
-def register_db(db_id: str, cfg: dict) -> None:
-    """Register a database's automation config. Called once per database at daemon startup."""
-    _db_configs[db_id.replace("-", "")] = cfg
+def register_data_source(data_source_id: str, cfg: dict) -> None:
+    """Register a data source's automation config. Called for each configured data source when config is applied."""
+    _data_source_configs[data_source_id.replace("-", "").lower()] = cfg
+
+
+def clear_data_sources() -> None:
+    """Forget every registered data source (config is applied declaratively: what is registered equals what is configured)."""
+    _data_source_configs.clear()
 
 
 def _flags(page: dict) -> dict:
-    """Return the automation flags for the database this page belongs to."""
-    db_id = page.get("parent", {}).get("database_id", "").replace("-", "")
-    return _db_configs.get(db_id, {})
-
-
-def _db_id_of(page: dict) -> str:
-    return page.get("parent", {}).get("database_id", "")
+    """Return the automation flags for the data source this page belongs to."""
+    return _data_source_configs.get(page_data_source_id(page), {})
 
 
 # ------------------------------------------------------------------ #
 #  Per-database Notion schema cache
 # ------------------------------------------------------------------ #
 
-_db_schema_cache: dict[str, dict[str, str]] = {}  # db_id -> {field_name -> field_type}
+_schema_cache: dict[str, dict[str, str]] = {}  # data source ID -> {field_name -> field_type}
 
 
-def _get_db_schema(client: "NotionClient", db_id: str) -> dict[str, str]:
-    """Return {field_name: field_type} for the given database. Cached per daemon run."""
-    key = db_id.replace("-", "")
-    if key not in _db_schema_cache:
+def _get_schema(client: "NotionClient", data_source_id: str) -> dict[str, str]:
+    """Return {field_name: field_type} for the given data source. Cached per daemon run."""
+    key = data_source_id.replace("-", "").lower()
+    if key not in _schema_cache:
         try:
-            db = client.get_database(db_id)
-            _db_schema_cache[key] = {
+            db = client.get_schema(data_source_id)
+            _schema_cache[key] = {
                 name: prop.get("type", "unknown")
                 for name, prop in db.get("properties", {}).items()
             }
-            logger.debug(f"Loaded schema for database {db_id}: {len(_db_schema_cache[key])} fields.")
+            logger.debug(f"Loaded schema for data source {data_source_id}: {len(_schema_cache[key])} fields.")
         except Exception as e:
-            logger.warning(f"Could not load schema for database {db_id}: {e}")
-            _db_schema_cache[key] = {}
-    return _db_schema_cache[key]
+            logger.warning(f"Could not load schema for data source {data_source_id}: {e}")
+            _schema_cache[key] = {}
+    return _schema_cache[key]
+
+
+def _quoted(names: list[str]) -> str:
+    return ", ".join(f"'{n}'" for n in names)
+
+
+def property_warnings(client: "NotionClient") -> list[str]:
+    """Warnings for names in the registered [[property_automations]] blocks that are not columns of the data source:
+    the property the config names, and the columns the automations write ("First X", "X Update Count"). Without
+    them the automation does nothing, so it is a Warning that names the key. One message per setting. A data
+    source whose schema cannot be read is skipped. The schema is read fresh so a column added since the last pass counts."""
+    out: list[str] = []
+    for ds_id, cfg in _data_source_configs.items():
+        _schema_cache.pop(ds_id, None)
+        schema = _get_schema(client, ds_id)
+        if not schema:
+            continue
+        label = f"property_automations {cfg.get('data_source_id') or ds_id}"
+        for key, field in (("closed_date_property", cfg.get("closed_date_field")), ("reopen_count_property", cfg.get("reopen_count_field"))):
+            if field and field not in schema:
+                out.append(f"{label}: {key}: '{field}' is not a property of this data source, so it is not used. "
+                           "Fix: correct the name to match a column, or remove the line.")
+        for key, fields, derived in (("first_value_properties", cfg.get("first_value_fields") or [], "First {}"),
+                                     ("update_count_properties", cfg.get("update_count_fields") or [], "{} Update Count")):
+            missing = [f for f in fields if f not in schema]
+            if missing:
+                subject = f"'{missing[0]}' is not a property" if len(missing) == 1 else f"{_quoted(missing)} are not properties"
+                out.append(f"{label}: {key}: {subject} of this data source, so {'it is' if len(missing) == 1 else 'they are'} not used. "
+                           "Fix: correct the name to match a column, or remove it from the list.")
+            no_column = [(f, derived.format(f)) for f in fields if f in schema and derived.format(f) not in schema]
+            if no_column:
+                names = _quoted([c for _, c in no_column])
+                what = "the column" if len(no_column) == 1 else "the columns"
+                out.append(f"{label}: {key}: {what} {names} {'does' if len(no_column) == 1 else 'do'} not exist, so "
+                           f"{_quoted([f for f, _ in no_column])} {'is' if len(no_column) == 1 else 'are'} not tracked. "
+                           f"Fix: add {'a column' if len(no_column) == 1 else 'columns'} with {'that exact name' if len(no_column) == 1 else 'those exact names'}, "
+                           "or remove the name from the list.")
+    return out
 
 
 # ------------------------------------------------------------------ #
@@ -140,7 +179,7 @@ def _build_first_value_write(
     return None
 
 
-def _resolve_tracking_fields(flags: dict, config_key: str, db_id: str) -> list[str]:
+def _resolve_tracking_fields(flags: dict, config_key: str, data_source_id: str) -> list[str]:
     """
     Return the list of field names to track for a given config key.
     Handles the due_date_tracking -> first_value_fields/update_count_fields migration.
@@ -150,10 +189,10 @@ def _resolve_tracking_fields(flags: dict, config_key: str, db_id: str) -> list[s
         return fields
 
     if flags.get("due_date_tracking"):
-        if db_id not in _deprecation_warned:
-            _deprecation_warned.add(db_id)
+        if data_source_id not in _deprecation_warned:
+            _deprecation_warned.add(data_source_id)
             logger.warning(
-                f"Database {db_id}: 'due_date_tracking = true' is deprecated. "
+                f"Data source {data_source_id}: 'due_date_tracking = true' is deprecated. "
                 f"Replace with 'first_value_fields = [\"Due Date\"]' and "
                 f"'update_count_fields = [\"Due Date\"]' in config.toml."
             )
@@ -185,25 +224,25 @@ def auto_closed_date(client: "NotionClient", page: dict, prev_page: dict | None)
       - Status is Complete but 'Closed Date' is empty -> backfill with last_edited_time.
     """
     flags = _flags(page)
-    if not flags.get("closed_date"):
+    closed_date_field = flags.get("closed_date_field")
+    if not closed_date_field:
         return {}
+    reopen_count_field = flags.get("reopen_count_field")
 
-    STATUS_FIELD       = "Status"
-    DONE_GROUP         = "Complete"
-    CLOSED_DATE_FIELD  = "Closed Date"
-    REOPEN_COUNT_FIELD = "Reopen Count"
+    STATUS_FIELD = "Status"
+    DONE_GROUP   = "Complete"
 
     current_group = _get_status_group(client, page, STATUS_FIELD)
     prev_group    = _get_status_group(client, prev_page, STATUS_FIELD)
-    closed_date   = _get_date(page, CLOSED_DATE_FIELD)
-    reopen_count  = _get_number(page, REOPEN_COUNT_FIELD)
+    closed_date   = _get_date(page, closed_date_field)
+    reopen_count  = _get_number(page, reopen_count_field) if reopen_count_field else None
     logger.info(f"Compare groups: {current_group=} -> {prev_group=}, closed_date={closed_date!r}, reopen_count={reopen_count!r}")
 
     updates = {}
 
     # Governance: initialize Reopen Count if missing (only if reopen_count tracking is enabled)
-    if flags.get("reopen_count") and reopen_count is None:
-        updates[REOPEN_COUNT_FIELD] = {"number": 0}
+    if reopen_count_field and reopen_count is None:
+        updates[reopen_count_field] = {"number": 0}
         reopen_count = 0
 
     # Transition: status moved INTO Complete (close)
@@ -212,15 +251,15 @@ def auto_closed_date(client: "NotionClient", page: dict, prev_page: dict | None)
             logger.info("Status moved to Complete (Closed Date already set) — respecting user date")
         else:
             logger.info("Status moved to Complete — stamping Closed Date")
-            updates[CLOSED_DATE_FIELD] = {"date": {"start": _now_local_iso()}}
+            updates[closed_date_field] = {"date": {"start": _now_local_iso()}}
         return updates
 
     # Transition: status moved OUT OF Complete (reopen)
     if prev_page is not None and prev_group == DONE_GROUP and current_group != DONE_GROUP:
         logger.info("Status moved out of Complete — clearing Closed Date, incrementing Reopen Count")
-        updates[CLOSED_DATE_FIELD] = {"date": None}
-        if flags.get("reopen_count"):
-            updates[REOPEN_COUNT_FIELD] = {"number": reopen_count + 1}
+        updates[closed_date_field] = {"date": None}
+        if reopen_count_field:
+            updates[reopen_count_field] = {"number": reopen_count + 1}
         return updates
 
     # Governance: non-Complete task still has a Closed Date — missed reopen while daemon was down.
@@ -229,9 +268,9 @@ def auto_closed_date(client: "NotionClient", page: dict, prev_page: dict | None)
     # actually closes the task. The explicit reopen transition above handles the live case.
     if current_group != DONE_GROUP and closed_date and prev_page is page:
         logger.info("Governance: non-Complete task has Closed Date — missed reopen; clearing Closed Date, incrementing Reopen Count")
-        updates[CLOSED_DATE_FIELD] = {"date": None}
-        if flags.get("reopen_count"):
-            updates[REOPEN_COUNT_FIELD] = {"number": reopen_count + 1}
+        updates[closed_date_field] = {"date": None}
+        if reopen_count_field:
+            updates[reopen_count_field] = {"number": reopen_count + 1}
         return updates
 
     # Governance: already Complete but Closed Date never set — backfill.
@@ -241,8 +280,8 @@ def auto_closed_date(client: "NotionClient", page: dict, prev_page: dict | None)
         raw_ts = page.get("last_edited_time")
         dt = _parse_closed_dt(raw_ts) if raw_ts else None
         backfill = dt.isoformat() if dt else _now_local_iso()
-        logger.info(f"Governance: 'Closed Date' missing for completed task — backfilling: {backfill}")
-        updates[CLOSED_DATE_FIELD] = {"date": {"start": backfill}}
+        logger.info(f"Governance: '{closed_date_field}' missing for completed task — backfilling: {backfill}")
+        updates[closed_date_field] = {"date": {"start": backfill}}
         return updates
 
     return updates
@@ -271,12 +310,12 @@ def auto_first_value(client: "NotionClient", page: dict, prev_page: dict | None)
     rich_text/text, url, email, phone_number.
     """
     flags = _flags(page)
-    db_id = _db_id_of(page)
-    fields = _resolve_tracking_fields(flags, "first_value_fields", db_id)
+    data_source_id = page_data_source_id(page)
+    fields = _resolve_tracking_fields(flags, "first_value_fields", data_source_id)
     if not fields:
         return {}
 
-    schema = _get_db_schema(client, db_id)
+    schema = _get_schema(client, data_source_id)
     updates = {}
 
     for field_name in fields:
@@ -330,12 +369,12 @@ def auto_update_count(client: "NotionClient", page: dict, prev_page: dict | None
     with a one-time warning per database.
     """
     flags = _flags(page)
-    db_id = _db_id_of(page)
-    fields = _resolve_tracking_fields(flags, "update_count_fields", db_id)
+    data_source_id = page_data_source_id(page)
+    fields = _resolve_tracking_fields(flags, "update_count_fields", data_source_id)
     if not fields:
         return {}
 
-    schema = _get_db_schema(client, db_id)
+    schema = _get_schema(client, data_source_id)
     updates = {}
 
     for field_name in fields:
@@ -393,6 +432,14 @@ def auto_last_edited_note(_client, page: dict, prev_page: dict | None) -> dict:
 
     return {}
 
+# ------------------------------------------------------------------ #
+#  Automation: if timebox/session "Ends", calculate time (minutes)
+# ------------------------------------------------------------------ #
+
+def auto_calculate_time_when_ended(_client, page: dict, prev_page: dict | None) -> dict:
+    """
+    If a page "Ends" and there is a datetime field Filled in (example: currently on a break) 
+    """
 
 # ------------------------------------------------------------------ #
 #  Registry — add/remove automations here
