@@ -1252,13 +1252,18 @@ def poll_for_changes(
 
     if found:
         _missing_check_at = None
-    elif _config_row_ids and (_missing_check_at is None or now - _missing_check_at >= _MISSING_RETRY_SECONDS):
-        # No config row at all: ask for a read, which recreates it if Notion says it is deleted. Looked into once per
-        # _MISSING_RETRY_SECONDS, and not at all once the recreation limit is used up (the row's message says so).
-        _missing_check_at = now
-        if _load_recreation()["count"] < _max_recreations:
-            logger.info("Hub: the Automator's config row is not in the config data source — checking whether it was deleted.")
-            needs_apply = True
+    elif _config_row_ids:
+        # No config row at all. The first miss only starts the wait (the user may restore the row from the Trash, and
+        # the old config keeps running meanwhile). After _MISSING_RETRY_SECONDS ask for a read, which recreates the row
+        # if Notion says it is deleted, then wait again; never once the recreation limit is used up (the row's message says so).
+        if _missing_check_at is None:
+            _missing_check_at = now
+            logger.info(f"Hub: the Automator's config row is not in the config data source; checking again in {_MISSING_RETRY_SECONDS // 60} minutes.")
+        elif now - _missing_check_at >= _MISSING_RETRY_SECONDS:
+            _missing_check_at = now
+            if _load_recreation()["count"] < _max_recreations:
+                logger.info("Hub: the Automator's config row is still not in the config data source — checking whether it was deleted.")
+                needs_apply = True
 
     flush(client)
     return new_snapshot, needs_apply

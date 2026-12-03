@@ -121,6 +121,42 @@ def _strip_files(page: dict) -> dict:
     return cleaned
 
 
+GOVERNANCE_RETRY_SECONDS = 300      # a governance pass that failed (timeout, reset connection) is run again after this long
+GOVERNANCE_MAX_RETRIES = 3          # then it waits for the next governance trigger (daily cron, config change, RTD activation)
+GOVERNANCE_RETRY_TRIGGER = "retry after a failed pass"
+_governance_retry: dict = {"due": None, "retries": 0}   # due: time.monotonic() value, None = nothing to retry
+
+
+def _plan_governance_retry(failed: bool, is_retry: bool) -> None:
+    """Called at the end of every governance pass: schedule a retry after a failed pass (at most GOVERNANCE_MAX_RETRIES
+    in a row), clear the schedule after a clean one."""
+    retries = _governance_retry["retries"] + 1 if is_retry else 0
+    if failed and retries <= GOVERNANCE_MAX_RETRIES - 1:
+        _governance_retry.update(due=time.monotonic() + GOVERNANCE_RETRY_SECONDS, retries=retries)
+        logger.warning(f"Governance pass incomplete: retry {retries + 1} of {GOVERNANCE_MAX_RETRIES} in {GOVERNANCE_RETRY_SECONDS // 60} minutes.")
+        return
+    if failed:
+        logger.warning(f"Governance pass still incomplete after {GOVERNANCE_MAX_RETRIES} retries: waiting for the next governance trigger.")
+    _governance_retry.update(due=None, retries=0)
+
+
+def retry_governance_if_due(client: NotionClient, state: "RuntimeState") -> bool:
+    """Run a governance pass that failed earlier once its retry time has come. True if it ran."""
+    if not governance_retry_due():
+        return False
+    logger.info("Running governance: retry after a failed pass.")
+    gov_created = run_governance(client, GOVERNANCE_RETRY_TRIGGER)
+    if gov_created:
+        _init_pass_on_pages(client, gov_created, state.snapshots)
+    refresh_rtd_snapshots(client, state)
+    return True
+
+
+def governance_retry_due() -> bool:
+    due = _governance_retry["due"]
+    return due is not None and time.monotonic() >= due
+
+
 def run_governance(client: NotionClient, trigger: str = "daemon") -> list[dict]:
     """
     Run all registered GOVERNANCE functions, then flush and reset Bot Notes.
@@ -142,10 +178,12 @@ def run_governance(client: NotionClient, trigger: str = "daemon") -> list[dict]:
             if result:
                 created_pages.extend(result)
         except Exception as e:
-            failures.append(f"{fn.__name__} failed: {e}. Fix: see the log for the cause; the pass is tried again at the next governance run.")
+            failures.append(f"{fn.__name__} failed: {e}. Fix: see the log for the cause; the pass is tried again in a few minutes.")
             logger.error(f"GOVERNANCE function '{fn.__name__}' failed: {e}")
     flush_bot_notes(client)
     clear_bot_notes()
+    failures.extend(recurring_tasks.governance_problems())
+    _plan_governance_retry(bool(failures), trigger == GOVERNANCE_RETRY_TRIGGER)
     hub.report("inheritance", warnings=recurring_tasks.inherit_warnings())
     try:
         hub.report("properties", warnings=property_warnings(client) + recurring_tasks.property_warnings(skip=set(_data_source_configs)))
@@ -257,8 +295,29 @@ def _with_updates(page: dict, updates: dict) -> dict:
     return {**page, "properties": properties}
 
 
+PAGE_RETRY_MAX = 3   # a page whose automations failed is run again at the next poll, this many times at most
+
+
+def _track_page_retry(retries: dict[str, dict], page: dict, prev_page: dict | None, failed: bool, created_pages: bool) -> None:
+    """Update a data source's retry list after a page's pass: a failed page is kept with the previous snapshot entry
+    it was compared with (so the change that triggered the automation shows as a difference again), a clean one is
+    dropped. A pass that created pages is not retried: running it again could create them twice."""
+    page_id = page["id"]
+    attempts = retries.pop(page_id, {}).get("attempts", 0)
+    if not failed:
+        return
+    if created_pages:
+        logger.warning(f"Page {page_id}: not run again because its failed pass already created pages (a retry could create them twice).")
+        return
+    if attempts >= PAGE_RETRY_MAX:
+        logger.warning(f"Page {page_id}: still failing after {PAGE_RETRY_MAX} retries; leaving it until the page changes.")
+        return
+    retries[page_id] = {"page": page, "prev": prev_page, "attempts": attempts + 1}
+
+
 def run_automations_on_page(
-    client: NotionClient, page: dict, prev_page: dict | None, problems: dict[str, list] | None = None
+    client: NotionClient, page: dict, prev_page: dict | None, problems: dict[str, list] | None = None,
+    failed: set[str] | None = None,
 ) -> tuple[dict | None, list[dict]]:
     """Run all registered automations for a single page and apply updates.
 
@@ -273,6 +332,10 @@ def run_automations_on_page(
         state. Only genuine user changes after the bot's writes will appear as diffs.
       - created_pages: pages created by automations (e.g. auto_recurring_tasks).
         Insert these into the snapshot so the next poll has a valid prev_page for them.
+
+    `failed`: when given, the page's ID is added to it if an automation raised or the write was refused, so the
+    caller can run the page again (see poll_database). An automation must raise on failure, never swallow the error,
+    and must be safe to run twice on the same (page, previous page) pair.
     """
     if prev_page is None:
         logger.info(f"First time seeing page {page['id']} — running automations for initial governance")
@@ -294,9 +357,11 @@ def run_automations_on_page(
                     previous = current   # the init pass compares a page with itself; keep it that way
         except Exception as e:
             logger.error(f"Automation '{fn.__name__}' failed on page {page['id']}: {e}")
+            if failed is not None:
+                failed.add(page["id"])
             if problems is not None:
                 _note_problem(problems, f"automation {fn.__name__}",
-                              f"automation '{fn.__name__}' failed on page {page['id']}: {e}. Fix: see the log; it is tried again when the page changes.")
+                              f"automation '{fn.__name__}' failed on page {page['id']}: {e}. Fix: see the log; it is tried again at the next poll ({PAGE_RETRY_MAX} times at most), then when the page changes.")
 
     post_edit_page: dict | None = None
     if updates:
@@ -305,17 +370,26 @@ def run_automations_on_page(
             post_edit_page = client.update_page_properties(page["id"], updates)
         except Exception as e:
             logger.error(f"Failed to update page {page['id']}: {e}")
+            if failed is not None:
+                failed.add(page["id"])
             if problems is not None:
-                _note_problem(problems, "update", f"could not write to page {page['id']}: {e}. Fix: see the log; it is tried again when the page changes.")
+                _note_problem(problems, "update", f"could not write to page {page['id']}: {e}. Fix: see the log; it is tried again at the next poll ({PAGE_RETRY_MAX} times at most), then when the page changes.")
 
     return post_edit_page, created_pages
 
 
-def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str, dict], since: str) -> dict[str, dict]:
+def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str, dict], since: str,
+                  retries: dict[str, dict] | None = None) -> tuple[dict[str, dict], bool]:
     """
-    Fetch pages changed since `since` (ISO timestamp), run automations, return updated snapshot.
+    Fetch pages changed since `since` (ISO timestamp), run automations, return (updated snapshot, query succeeded).
     snapshot: {page_id: page_dict} from the previous poll
+    The caller moves its poll pointer forward only when the query succeeded; after a failed query the same window is
+    asked for again at the next poll, so no change made meanwhile is skipped.
+    retries: this data source's retry list {page id: {page, prev, attempts}}, kept by the caller between polls. A page
+    whose automations failed is run again at the next poll with the same previous page, so the change that triggered
+    them is not lost; see _track_page_retry.
     """
+    retries = {} if retries is None else retries
     logger.info(f"Polling data source {data_source_id} for changes since {since} ...")
     filter_payload = {
         "timestamp": "last_edited_time",
@@ -328,12 +402,16 @@ def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str,
         logger.error(f"Failed to query data source {data_source_id}: {e}")
         _note_problem(problems, "query", f"could not read the data source: {e}. Fix: check that the integration is shared with it; it is tried again at the next poll.")
         _set_poll_errors(data_source_id, problems)
-        return snapshot
+        return snapshot, False
 
     new_snapshot = dict(snapshot)  # preserve baseline for pages not returned this poll
-    for page in pages:
+    returned = {p["id"] for p in pages}
+    # A page edited again since its failed pass comes back in `pages` (fresh); otherwise run the stored copy.
+    work = list(pages) + [r["page"] for page_id, r in retries.items() if page_id not in returned]
+    for page in work:
         page_id = page["id"]
-        prev_page = snapshot.get(page_id)
+        retrying = page_id in retries
+        prev_page = retries[page_id]["prev"] if retrying else snapshot.get(page_id)
         stripped = _strip_files(page)
 
         # Notion's on_or_after filter is inclusive, so a page whose last_edited_time
@@ -341,14 +419,16 @@ def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str,
         # Guard: same timestamp AND same content → truly unchanged, skip.
         # If content differs despite same timestamp (two edits within the same minute),
         # fall through and process normally.
-        if prev_page is not None and page.get("last_edited_time") == prev_page.get("last_edited_time"):
+        if not retrying and prev_page is not None and page.get("last_edited_time") == prev_page.get("last_edited_time"):
             if stripped == prev_page:
                 logger.debug(f"Skipping unchanged page {page_id} (last_edited_time boundary overlap)")
                 new_snapshot[page_id] = stripped
                 continue
             logger.debug(f"Page {page_id}: same last_edited_time but content changed — processing")
 
-        post_edit_page, created = run_automations_on_page(client, page, prev_page, problems)
+        failed: set[str] = set()
+        post_edit_page, created = run_automations_on_page(client, page, prev_page, problems, failed)
+        _track_page_retry(retries, page, prev_page, page_id in failed, bool(created))
         # Use the post-edit page (returned by the API after bot writes) as the snapshot
         # entry so the next poll's prev_page reflects what the bot left, not the pre-poll
         # state. Only genuine user changes after the bot's writes will appear as diffs.
@@ -367,7 +447,7 @@ def poll_database(client: NotionClient, data_source_id: str, snapshot: dict[str,
         logger.info(f"  → {len(pages)} changed page(s) processed.")
     else:
         logger.info(f"  → No changes.")
-    return new_snapshot
+    return new_snapshot, True
 
 
 def _poll_rtd_for_changes(
@@ -425,6 +505,7 @@ class RuntimeState:
     data_source_ids: list[str] = field(default_factory=list)
     snapshots: dict[str, dict[str, dict]] = field(default_factory=dict)        # data source -> {page id: page}
     last_polled: dict[str, str] = field(default_factory=dict)                  # data source -> poll pointer
+    page_retries: dict[str, dict[str, dict]] = field(default_factory=dict)     # data source -> pages to run again
     rtd_definitions_ids: list[str] = field(default_factory=list)               # one per active recurring pair
     rtd_snapshots: dict[str, dict[str, dict]] = field(default_factory=dict)    # definitions data source -> snapshot
     last_polled_rtd: dict[str, str] = field(default_factory=dict)
@@ -485,6 +566,7 @@ def apply_config(
     for data_source_id in [ds for ds in state.snapshots if ds not in wanted]:
         del state.snapshots[data_source_id]
         state.last_polled.pop(data_source_id, None)
+        state.page_retries.pop(data_source_id, None)
         logger.info(f"Stopped monitoring data source {data_source_id}.")
     for data_source_id in wanted:
         if data_source_id not in state.snapshots:
@@ -513,6 +595,19 @@ def refresh_rtd_snapshots(client: NotionClient, state: RuntimeState) -> None:
         state.rtd_snapshots[definitions_id] = {p["id"]: _strip_files(p) for p in pages}
         state.last_polled_rtd[definitions_id] = _utcnow_iso()
         logger.info(f"RTD snapshot built for {definitions_id} ({len(pages)} definition(s)).")
+
+
+def poll_data_sources(client: NotionClient, state: RuntimeState) -> None:
+    """Poll every configured data source once. A source's poll pointer moves forward only when its query succeeded, so
+    changes made during a failed poll are asked for again at the next one (like the RTD poll)."""
+    for data_source_id in state.data_source_ids:
+        poll_start = _utcnow_iso()
+        state.snapshots[data_source_id], polled = poll_database(
+            client, data_source_id, state.snapshots[data_source_id], state.last_polled[data_source_id],
+            state.page_retries.setdefault(data_source_id, {}),
+        )
+        if polled:
+            state.last_polled[data_source_id] = poll_start
 
 
 def poll_rtd_definitions(client: NotionClient, state: RuntimeState) -> bool:
@@ -814,6 +909,9 @@ def main():
             # the new baseline and don't re-trigger governance next poll.
             refresh_rtd_snapshots(client, state)
 
+        # A governance pass that failed (timeout, reset connection) is run again after a few minutes.
+        retry_governance_if_due(client, state)
+
         # RTD change detection — triggers governance only when an RTD is activated.
         if poll_rtd_definitions(client, state):
             logger.info("Running governance: RTD definition activated.")
@@ -823,12 +921,7 @@ def main():
             # Refresh RTD snapshots so bot-written Bot Notes don't re-trigger governance.
             refresh_rtd_snapshots(client, state)
 
-        for data_source_id in state.data_source_ids:
-            poll_start = _utcnow_iso()
-            state.snapshots[data_source_id] = poll_database(
-                client, data_source_id, state.snapshots[data_source_id], state.last_polled[data_source_id]
-            )
-            state.last_polled[data_source_id] = poll_start
+        poll_data_sources(client, state)
         time.sleep(poll_interval)
 
 

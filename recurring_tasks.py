@@ -49,6 +49,25 @@ def page_data_source_id(page: dict) -> str:
 _rtd_pairs: list[dict] = []
 _pair_by_tasks_data_source: dict[str, dict] = {}  # normalized tasks_data_source_id -> pair dict
 
+_governance_problems: dict[str, list] = {}  # kind -> [first text, count] of the current governance pass (reset at its start)
+
+
+def _note_governance_problem(kind: str, text: str) -> None:
+    """Remember a failure that left part of the governance pass undone (a read, a write or a task creation that
+    failed). run_governance reads them with governance_problems() to show them and to schedule a retry."""
+    if kind in _governance_problems:
+        _governance_problems[kind][1] += 1
+    else:
+        _governance_problems[kind] = [text, 1]
+
+
+def governance_problems() -> list[str]:
+    """One message per kind of failure in the last governance pass, with how many times it happened."""
+    return [f"{text}" + (f" ({count} times)" if count > 1 else "") for text, count in _governance_problems.values()]
+
+
+_RETRY_FIX = "Fix: nothing if it was a timeout (the pass is tried again in a few minutes); otherwise see the log."
+
 _week_start_day: int = 0  # 0 = Monday … 6 = Sunday; configurable via week_start in config.toml
 _day_start_hour: int = 0  # Hour (0–23) when the logical day begins; midnight to this hour is "yesterday"
 
@@ -758,9 +777,9 @@ def _task_in_period(
     an open task with no Due Date always counts as belonging to the current period.
 
     Auto-cancelled tasks are correctly attributed to their due period because
-    governance stamps Closed Date = min(_period_end(period, due), yesterday 23:59),
-    placing the cancellation at the last moment of the due period — or yesterday
-    if that period hasn't ended yet — rather than the day governance ran.
+    governance stamps Closed Date = _cancel_close_date(period, due, now): the last minute of the due
+    period (the minute before day_start_hour starts the next one) — or the end of the last finished day
+    if that period hasn't ended yet — rather than the moment governance ran.
     """
     if not current_period_key:
         return False
@@ -850,10 +869,24 @@ def _get_due_end_or_start(page: dict) -> datetime | None:
         return None
 
 
-def _is_overdue_by(due: datetime, grace_days: float, now: datetime | None = None) -> bool:
+def _due_is_date_only(page: dict) -> bool:
+    """True when the Due Date has no time of day (its end, or start when there is no end)."""
+    date = ((_get_prop(page, "Due Date") or {}).get("date")) or {}
+    return "T" not in (date.get("end") or date.get("start") or "")
+
+
+def _is_overdue_by(due: datetime, grace_days: float, now: datetime | None = None, date_only: bool = False) -> bool:
+    """True when the current logical day is more than grace_days after the logical day of `due`.
+
+    Times of day are ignored: a task due today at 06:00 is not overdue at an 18:00 run (a restart, a config apply),
+    only from the next logical day on, and `day_start_hour` decides where a day starts (02:59 is still yesterday).
+    `due` is the Due Date's end, or its start when it has no end, so a range is overdue only after its last day.
+    date_only: the Due Date has no time, so its own date is the logical day (midnight would count as the day before)."""
     if now is None:
         now = datetime.now().astimezone()
-    return (now - due) > timedelta(days=grace_days)
+    now_day = _period_dt(now.astimezone()).date()
+    due_day = due.date() if date_only else _period_dt(due.astimezone()).date()
+    return (now_day - due_day).days > grace_days
 
 
 def _period_start(period: str | None, now: datetime) -> datetime:
@@ -869,26 +902,45 @@ def _period_start(period: str | None, now: datetime) -> datetime:
 
 
 def _period_end(period: str | None, dt: datetime) -> datetime:
-    """Return 23:59:00 on the last day of the period that `dt` falls in.
+    """The last minute of the logical period that `dt` falls in: one minute before the next period starts at
+    day_start_hour (02:59 the next morning when day_start_hour is 3; 23:59 when it is 0). Same end as a Due Date range.
 
     Used to set Closed Date on auto-cancelled tasks so the cancellation is
     attributed to the period the task was *due* in, not the day governance ran.
     """
+    logical = _period_dt(dt)   # a time before day_start_hour belongs to the previous day
     if period == "Week":
-        end = _week_start_date(dt) + timedelta(days=6)
-        return end.replace(hour=23, minute=59, second=0, microsecond=0)
-    if period == "Month":
-        last_day = calendar.monthrange(dt.year, dt.month)[1]
-        return dt.replace(day=last_day, hour=23, minute=59, second=0, microsecond=0)
-    if period == "Year":
-        return dt.replace(month=12, day=31, hour=23, minute=59, second=0, microsecond=0)
-    # Day (or unknown): end of that day
-    return dt.replace(hour=23, minute=59, second=0, microsecond=0)
+        last = _week_start_date(logical) + timedelta(days=6)
+    elif period == "Month":
+        last = logical.replace(day=calendar.monthrange(logical.year, logical.month)[1])
+    elif period == "Year":
+        last = logical.replace(month=12, day=31)
+    else:   # Day (or unknown): end of that day
+        last = logical
+    return last.replace(hour=23, minute=59, second=0, microsecond=0) + timedelta(hours=_day_start_hour)
+
+
+def _cancel_close_date(period: str | None, due: datetime, now: datetime) -> str:
+    """Closed Date for an auto-cancelled task: the end of the period its Due Date falls in, but no later than the
+    end of the last finished logical day (a Closed Date in the future would be wrong while the period is still running)."""
+    last_finished_end = _period_dt(now).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=_day_start_hour, minutes=-1)
+    return min(_period_end(period, due), last_finished_end).isoformat()
 
 
 # ------------------------------------------------------------------ #
 #  Task creation
 # ------------------------------------------------------------------ #
+
+def _error_text(e: Exception) -> str:
+    """The error as text, with Notion's own message when the response has one (a bare '400 Bad Request' says nothing)."""
+    message = ""
+    if getattr(e, "response", None) is not None:
+        try:
+            message = e.response.json().get("message", "")
+        except Exception:
+            pass
+    return f"{e} (Notion: {message})" if message else str(e)
+
 
 def _create_next_task(
     client: "NotionClient",
@@ -1082,17 +1134,28 @@ def _create_next_task(
     if rtd_icon and rtd_icon.get("type") == "file":
         rtd_icon = None  # file URLs are not reliably writable via API
 
-    def _do_create(page_props: dict) -> object:
+    def _create_with(page_props: dict, template: dict) -> object:
         """Call create_page with icon, degrading gracefully if Notion_API is pre-v1.1.2."""
         if rtd_icon:
             try:
-                return client.create_page(db_id, page_props, icon=rtd_icon, template={"type": "default"})
+                return client.create_page(db_id, page_props, icon=rtd_icon, template=template)
             except TypeError:
                 logger.warning(
                     f"Notion_API does not support the 'icon' parameter — upgrade to v1.1.2+. "
                     f"Task created without icon for '{def_name}'."
                 )
-        return client.create_page(db_id, page_props, template={"type": "default"})
+        return client.create_page(db_id, page_props, template=template)
+
+    def _do_create(page_props: dict) -> object:
+        """Create the task from the data source's default template; a data source with no default template (Notion
+        answers 400 'No default template is configured') gets the task without a template (live sandbox, 2026-12-03)."""
+        try:
+            return _create_with(page_props, {"type": "default"})
+        except Exception as e:
+            if "No default template" not in _error_text(e):
+                raise
+            logger.info(f"Data source {db_id} has no default template: creating '{def_name}' task without a template.")
+            return _create_with(page_props, {"type": "none"})
 
     try:
         new_page = _do_create(_filter_optional(props, pair))
@@ -1115,15 +1178,42 @@ def _create_next_task(
                 logger.info(f"Created recurring task for definition {definition_id}, instance #{new_instance} (no inherited fields).")
                 return new_page
             except Exception as e2:
-                logger.error(f"Failed to create recurring task for definition {definition_id}: {e2}")
+                logger.error(f"Failed to create recurring task for definition {definition_id}: {_error_text(e2)}")
+                _note_governance_problem("create", f"recurring tasks: a task could not be created: {_error_text(e2)}. {_RETRY_FIX}")
                 return None
-        logger.error(f"Failed to create recurring task for definition {definition_id}: {e}")
+        logger.error(f"Failed to create recurring task for definition {definition_id}: {_error_text(e)}")
+        _note_governance_problem("create", f"recurring tasks: a task could not be created: {_error_text(e)}. {_RETRY_FIX}")
         return None
 
 
 # ------------------------------------------------------------------ #
 #  Startup governance
 # ------------------------------------------------------------------ #
+
+def _grace_days(definition: dict, def_name: str) -> float:
+    """The RTD's Grace Period (days): blank is 0, a negative value is a Warning and 0."""
+    grace = _get_number(definition, "Grace Period (days)")
+    if grace is None:
+        return 0
+    if grace < 0:
+        logger.warning(f"RTD '{def_name}': Grace Period is negative ({grace}) — defaulting to 0.")
+        return 0
+    return grace
+
+
+def _period_quota(cadence_type: str | None, cadence_n: float | None, def_name: str) -> int | None:
+    """How many tasks fill a period for these cadences (Once = 1; Maximum/Exactly N = N, at least 1); None = no quota."""
+    if cadence_type == "Once per period":
+        n_threshold = 1
+    elif cadence_n is not None and cadence_type in ("Maximum N per period", "Exactly N per period"):
+        n_threshold = int(cadence_n)
+    else:
+        return None
+    if n_threshold < 1:
+        logger.warning(f"RTD '{def_name}': N Cadence={n_threshold} for '{cadence_type}' is < 1 — treating as 1.")
+        n_threshold = 1
+    return n_threshold
+
 
 def run_recurring_governance(client: "NotionClient") -> list[dict]:
     """
@@ -1141,6 +1231,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
     can run an automations init pass on them immediately (populating fields like
     Reopen Count and Due Date Update Count that are only written during init).
     """
+    _governance_problems.clear()
     if not _rtd_pairs:
         return []
 
@@ -1164,12 +1255,14 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
             )
         except Exception as e:
             logger.error(f"Failed to fetch recurring definitions for pair {pair['definitions_data_source_id']}: {e}")
+            _note_governance_problem(f"definitions {pair['definitions_data_source_id']}", f"recurring tasks: could not read the definitions {pair['definitions_data_source_id']}: {e}. {_RETRY_FIX}")
             continue
 
         try:
             all_tasks = client.query_database(pair["tasks_data_source_id"])
         except Exception as e:
             logger.error(f"Failed to fetch tasks for pair {pair['tasks_data_source_id']}: {e}")
+            _note_governance_problem(f"tasks {pair['tasks_data_source_id']}", f"recurring tasks: could not read the tasks {pair['tasks_data_source_id']}: {e}. {_RETRY_FIX}")
             continue
 
         # Register all RTD pages as examined so Bot Notes are cleared on resolved issues
@@ -1233,12 +1326,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
             if task_type == "Responsibility" and not reconcile_active:
                 do_not_autoclose = bool((_get_prop(definition, "Do Not Autoclose") or {}).get("checkbox"))
                 if not do_not_autoclose:
-                    grace = _get_number(definition, "Grace Period (days)")
-                    if grace is None:
-                        grace = 1  # blank = 1-day grace (one governance cycle after period ends)
-                    elif grace < 0:
-                        logger.warning(f"RTD '{def_name}': Grace Period is negative ({grace}) — defaulting to 0.")
-                        grace = 0
+                    grace = _grace_days(definition, def_name)  # blank = cancelled on the first logical day after the due date
                     for task in open_tasks:
                         ignore_prop = _get_prop(task, "Ignore Grace Period (Recurring Task)")
                         if ignore_prop and ignore_prop.get("checkbox"):
@@ -1253,7 +1341,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                             task_pk = _period_key(period, _get_due_end_or_start(task) or now)
                         else:
                             task_pk = None
-                        if _is_overdue_by(due, grace):
+                        if _is_overdue_by(due, grace, date_only=_due_is_date_only(task)):
                             reason = "grace period expired"
                             task_name = _get_title(task)
                             # For "Minimum N per period": if the minimum was met in the task's
@@ -1286,16 +1374,15 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                                         )
                                     except Exception as e:
                                         logger.error(f"Failed to carry forward task {task['id']}: {e}")
+                                        _note_governance_problem("carry forward", f"recurring tasks: could not carry forward a task: {e}. {_RETRY_FIX}")
                                     continue
                             logger.info(f"Auto-cancelling task '{task_name}' ({task['id']}) for '{def_name}': {reason}.")
-                            # Set Closed Date to the last moment of the period the Due Date
-                            # falls in (e.g. April 30 23:59 for a Monthly task due in April),
-                            # but no later than yesterday at 23:59 — if the period hasn't ended
-                            # yet (today is still inside it), a future Closed Date would be wrong.
-                            yesterday_end = (now - timedelta(days=1)).replace(
-                                hour=23, minute=59, second=0, microsecond=0
-                            )
-                            close_date = min(_period_end(period, due), yesterday_end).isoformat()
+                            # Set Closed Date to the last minute of the period the Due Date falls in
+                            # (the minute before the next period starts at day_start_hour), but no later
+                            # than the end of the last finished day: a future Closed Date would be wrong.
+                            # A Due Date without a time is midnight, which counts as the day before: use the day's own start.
+                            stamp_due = due + timedelta(hours=_day_start_hour) if _due_is_date_only(task) else due
+                            close_date = _cancel_close_date(period, stamp_due, now)
                             cancel_updates = {"Status": {"status": {"name": "Cancelled"}}}
                             cancel_updates[closed_date_field] = {"date": {"start": close_date}}
                             try:
@@ -1304,10 +1391,18 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                                 cancelled_tasks.append(updated)
                             except Exception as e:
                                 logger.error(f"Failed to cancel overdue task {task['id']}: {e}")
+                                _note_governance_problem("cancel", f"recurring tasks: could not cancel a task: {e}. {_RETRY_FIX}")
 
-            # --- Habit: roll open tasks from a previous period forward to the current period ---
+            # --- Habit: roll overdue open tasks forward to the current period ---
+            # The trigger is the one Responsibilities use for auto-cancel: overdue when the current logical day is more
+            # than Grace Period (days) after the logical day of the Due Date's end (blank = 0). A Habit is never
+            # cancelled; it is rescheduled (DESIGN.md "Habit Due Dates with Rolling Forward"). Runs before the "ensure a
+            # task exists" step below, so the existing page, with anything the user added to it, is reused instead of a
+            # new task being created. A Habit still inside its grace period is left untouched, exactly like a Responsibility:
+            # it does not cover the current period, so a task is created for it (several open tasks are allowed).
             # Also bootstraps existing Habit tasks that pre-date the Due Date feature (no Due Date set).
             if task_type == "Habit" and period and current_period_key and not reconcile_active:
+                habit_grace = _grace_days(definition, def_name)
                 for task in open_tasks:
                     due = _get_due_end_or_start(task)
                     task_name = _get_title(task)
@@ -1320,9 +1415,10 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                                 logger.info(f"Setting initial Due Date on Habit task '{task_name}' ({task['id']}) for '{def_name}'.")
                             except Exception as e:
                                 logger.error(f"Failed to set Due Date on Habit task {task['id']}: {e}")
+                                _note_governance_problem("set the Due Date of", f"recurring tasks: could not set the Due Date of a task: {e}. {_RETRY_FIX}")
                         continue
-                    if _period_key(period, due) >= current_period_key:
-                        continue  # current or future period — nothing to do
+                    if not _is_overdue_by(due, habit_grace, date_only=_due_is_date_only(task)):
+                        continue  # still inside its Due Date or grace period: left as it is; the step below still creates a task for the current period if none covers it
                     roll_updates: dict = {
                         "Occurrence # this Period (Recurring Task)": {"number": 1},
                         "First Due Date": {"date": None},
@@ -1338,6 +1434,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                         logger.info(f"Rolling forward Habit task '{task_name}' ({task['id']}) for '{def_name}' to current period.")
                     except Exception as e:
                         logger.error(f"Failed to roll forward Habit task {task['id']}: {e}")
+                        _note_governance_problem("roll forward", f"recurring tasks: could not roll forward a task: {e}. {_RETRY_FIX}")
 
             remaining_open = [t for t in open_tasks if t["id"] not in cancelled_ids]
 
@@ -1366,17 +1463,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                 # appear open in all_tasks since the snapshot predates the pass).
                 force_next = False
                 if period and cadence_type != "Unlimited" and current_period_key:
-                    if cadence_type == "Once per period":
-                        n_threshold = 1
-                    elif cadence_n is not None and cadence_type in ("Maximum N per period", "Exactly N per period"):
-                        n_threshold = int(cadence_n)
-                    else:
-                        n_threshold = None
-                    if n_threshold is not None and n_threshold < 1:
-                        logger.warning(
-                            f"RTD '{def_name}': N Cadence={n_threshold} for '{cadence_type}' is < 1 — treating as 1."
-                        )
-                        n_threshold = 1
+                    n_threshold = _period_quota(cadence_type, cadence_n, def_name)
                     if n_threshold is not None:
                         # Only completions count — skipped/cancelled tasks are retried,
                         # not treated as consuming the period quota.
@@ -1482,6 +1569,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                                 client.update_page_properties(task["id"], rec_updates)
                             except Exception as e:
                                 logger.error(f"Reconcile: failed to update task {task['id']}: {e}")
+                                _note_governance_problem("update", f"recurring tasks: could not update a task: {e}. {_RETRY_FIX}")
                         if not task_cancelled:
                             current_occurrence += 1
 
@@ -1567,6 +1655,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                                 client.update_page_properties(task["id"], _filter_optional(drift_updates, pair))
                             except Exception as e:
                                 logger.error(f"Failed to correct task {task['id']}: {e}")
+                                _note_governance_problem("correct", f"recurring tasks: could not correct a task: {e}. {_RETRY_FIX}")
 
                         if not task_cancelled:
                             current_occurrence += 1
@@ -1617,6 +1706,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                     logger.debug(f"Updated Current Period on RTD '{def_name}'.")
                 except Exception as e:
                     logger.error(f"Failed to update Current Period on RTD '{def_name}': {e}")
+                    _note_governance_problem("current period", f"recurring tasks: could not update Current Period on a definition: {e}. {_RETRY_FIX}")
 
     logger.info("Recurring task governance complete.")
     return created_pages

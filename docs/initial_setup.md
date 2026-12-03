@@ -105,3 +105,5 @@ To pause everything a row controls, set its Status to anything other than **Acti
 ## 9. Run it all the time
 
 Install it as a service so it starts on boot: README section "6. Run as a System Service".
+
+If something does not start or work, see [troubleshooting.md](troubleshooting.md).

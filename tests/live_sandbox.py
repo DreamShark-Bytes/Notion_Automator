@@ -251,6 +251,7 @@ def scenario_deleted_row(client, page_id: str, created: list, res: Results) -> N
     res.check(hub._read_stored_config() == _tasks_toml(tasks_ds), "a clean apply stores the row's TOML verbatim in the stored config file")
 
     client.archive_page(row["id"])
+    created.remove(("page", row["id"]))   # already in the trash: Notion refuses to trash it again, so cleanup must skip it
     config = None
     for _ in range(5):  # a query right after a create may lag behind
         config = hub.read_config(client)

@@ -33,6 +33,7 @@ Notion's built-in automations are powerful but gated behind paid plans and limit
 - [Recurring Tasks](#recurring-tasks)
 - [Adding Your Own Automations](#adding-your-own-automations)
 - [Tuning Poll Interval](#tuning-poll-interval)
+- [Troubleshooting](#troubleshooting)
 - [How it compares to Notion's built-in automations](#how-it-compares-to-notions-built-in-automations)
 - [Usage Guide](#usage-guide)
 - [Updating](#updating)
@@ -186,7 +187,7 @@ The daily governance pass does not re-read the config, but it does compare each 
 
 **The stored copy, `config_automations.toml`.** After each apply that had no Errors, the bot writes the row's code block to `config_automations.toml` next to `config.toml`, exactly as you wrote it (comments and spacing included), under a header line that says the bot wrote it. It is used in two cases: the config row is deleted (below), and the Hub cannot be reached at startup after it has worked once (the daemon then runs from the copy and logs a warning). Do not edit it while the Hub is in use: the next apply overwrites it. If a file with that name exists that the bot did not write, the bot leaves it alone, puts a Warning on the row, and keeps no copy until you rename it.
 
-**If the config row is deleted.** The daemon notices within a few minutes (no restart needed), and asks Notion for the saved page. Only if Notion says the page is gone or in the trash does the bot create a new row. If the page still exists elsewhere (moved to another data source) nothing is created and the log says where it is: move it back. The new row is restored from the stored copy and is `Active`, with a note above the code block that links the earlier row, or, if no copy exists (the config was never applied), a blank example row that is not Active. The Warnings column says what happened and links every earlier row of the chain; it clears after 24 hours, or when you set Config Version again. Setting Status to `On hold` stops the automations; deleting the row does not. At most 2 rows are created in a row (`hub_max_recreations` in `config.toml`, counted in `config_hub_state.toml`); the last one writes an Error that automatic recreation then stops until a restart, so a loop that keeps deleting the row cannot create pages forever.
+**If the config row is deleted.** The daemon notices (no restart needed): when the row has been missing for 5 minutes it asks Notion for the saved page. Until then the running config keeps working, and a row you restore from the Trash in that time is simply picked up again. Only if Notion says the page is gone or in the trash does the bot create a new row. If the page still exists elsewhere (moved to another data source) nothing is created and the log says where it is: move it back. The new row is restored from the stored copy and is `Active`, with a note above the code block that links the earlier row, or, if no copy exists (the config was never applied), a blank example row that is not Active. The Warnings column says what happened and links every earlier row of the chain; it clears after 24 hours, or when you set Config Version again. Setting Status to `On hold` stops the automations; deleting the row does not. At most 2 rows are created in a row (`hub_max_recreations` in `config.toml`, counted in `config_hub_state.toml`); the last one writes an Error that automatic recreation then stops until a restart, so a loop that keeps deleting the row cannot create pages forever.
 
 **Problems in `config.toml` itself.** A value the daemon cannot use (for example an unknown `week_start`, or `day_start_hour` that is not a number) falls back to its default and shows in Warnings as `[config.toml] ...`, with a Report line `🟡 config.toml: N warning(s), see Warnings`. A missing token or ID stops the daemon instead, and that is only in the log.
 
@@ -272,6 +273,8 @@ Logs are written to `notion_daemon.log` in the project directory.
 Automatically stamps a **Closed Date** field when a task moves to the Done status group, and clears it if the task is reopened. If you pre-fill Closed Date before closing (e.g. to backdate a completion), the bot leaves your value in place.
 
 On daemon startup, any task already in Done without a Closed Date gets backfilled from its `last_edited_time`.
+
+A recurring task that the bot cancels when it is overdue gets a Closed Date at the last minute of the period it was due in: the minute before the next period starts at `day_start_hour` (02:59 the next morning when `day_start_hour` is 3), the same as the end of its Due Date range. Tasks cancelled by an earlier version keep their old 23:59 stamp.
 
 ### Notion setup
 
@@ -368,7 +371,7 @@ Create a new database in Notion with these fields:
 | Period              | Select    | `Day`, `Week`, `Month`, `Year`                                                                                                                           |
 | Anchor Day          | Number    | Mon=1 … Sun=7 for weekly; 1–31 for monthly (overflows to last day of month)                                                                              |
 | Anchor Time         | Text      | e.g. `13:00`; blank = no specific time                                                                                                                   |
-| Grace Period (days) | Number    | Responsibilities only — auto-cancelled this many days past due; blank = 1-day default; set 0 to cancel immediately after anchor time                     |
+| Grace Period (days) | Number    | Responsibilities: auto-cancelled when this many whole days have passed after the due date's day. Habits: rolled forward to the current period at the same point (never cancelled; a Habit inside its grace period stays where it is, like a Responsibility, and a task is still created for the current period). Blank = 0 (acts on the first run on the day after the due date). Times of day are ignored, so a task due today at 6am is never cancelled by a midday run |
 | Current Period      | Date      | Optional — bot writes the current period's start and end datetimes each governance pass; enables Notion formulas that filter tasks to the current period |
 | Notes               | Rich Text |                                                                                                                                                          |
 | Last Completed      | Rollup    | Max of `Closed Date` from related tasks                                                                                                                  |
@@ -435,6 +438,12 @@ Set `poll_interval` in `config.toml` (applies to all databases).
 
 ---
 
+## Troubleshooting
+
+Timeouts and dropped connections to Notion happen. The program retries what it can, and shows what it could not do on the config row. See [docs/troubleshooting.md](docs/troubleshooting.md) for what each message means and what to do: log lines such as `Read timed out` and `ConnectionResetError`, the `[poll]` and `[governance]` Errors, a recurring task that was not created, and start-up errors.
+
+---
+
 ## How it compares to Notion's built-in automations
 
 | Feature                   | This daemon                  | Notion built-in |
@@ -466,6 +475,12 @@ Changing an RTD's `Period`, `Cadence Type`, or `N Cadence` doesn't trigger gover
 
 **Protecting a customized Responsibility task from auto-cancellation:**
 If you edit a specific recurring task instance — renaming it, changing the due date, scoping it to a particular case — you may not want the grace period cron to cancel it on schedule. Check `Ignore Grace Period (Recurring Task)` directly on that task. The bot will skip it during every grace period evaluation for as long as it stays open. When you close it, the next task in the series is created fresh with the checkbox unchecked, so normal behavior resumes automatically.
+
+**Changing a definition's Period, Cadence Type or N Cadence:**
+A period can then hold more open tasks than its quota, or several open tasks at once. The bot does not cancel or delete them; delete or close the extras yourself. It only stops creating new tasks for a period that is already covered.
+
+**Grace Period on Habits:**
+A Habit is never cancelled, but it uses Grace Period too: once its due day plus the grace days have passed, the same task is rolled forward to the current period (new Due Date, `Occurrence #` 1, update counters reset). With a blank Grace Period that happens on the first run of the day after the due date, as before. With a Grace Period of 2 a Habit due Monday keeps its Monday date until Thursday's first run, and a task for each new period is still created meanwhile, exactly as for a Responsibility with a grace period (several open tasks are fine; delete extras yourself). Whatever you added to the task page stays, because it is the same page.
 
 **`Current Period` field — filtering tasks to the current period in Notion:**
 Add a `Current Period` Date field to your definitions database. Governance writes the current period's start and end datetimes to it on every governance pass. You can then use a Notion formula on your task pages to check whether a task's Due Date falls within the current period:

@@ -17,9 +17,19 @@ An automation is a small Python function. The daemon calls it when something cha
 - `auto_recurring_tasks` must stay last in `AUTOMATIONS`: it creates pages, so it runs after the automations that stamp fields.
 - Never call the Notion REST API directly. Use the `Notion_API` client that is passed in (`client.update_page_properties()`, `client.create_page()`).
 
-## Be safe to run twice
+## Failures and retries
 
-The bot's own writes show up as changes on the next poll, so every automation must be idempotent: compare the current value with the value you would write, and return `{}` when they already match. Otherwise the automation re-triggers itself.
+You do not write retry code. Notion times out and drops connections now and then, and the daemon handles it:
+
+- A failed poll is asked for again at the next poll, so no change is skipped.
+- A page whose automation raised, or whose write was refused, is run again at the next poll with the same previous page, up to 3 times. After that it is left until the page changes, and the problem stays as an `[poll]` Error on the config row.
+- A governance function (`fn(client)`) that raises, or a recurring-task read or write that fails, is run again as a whole after 5 minutes, up to 3 times.
+
+What the retry needs from your function:
+
+1. **Raise on failure.** Do not catch an exception and carry on, and do not return `{}` after an error: a swallowed failure cannot be retried and the change is lost. Let it propagate, or catch it only to raise a clearer one.
+2. **Be safe to run twice** on the same (page, previous page) pair. The bot's own writes also show up as changes on the next poll, so compare the current value with the value you would write and return `{}` when they already match. Return absolute values (`{"Closed Date": ...}`), not "add one" instructions.
+3. **Check before you create a page.** A pass that already created pages is never retried (a retry could create them twice), so if a later step of yours fails after a creation, that page is not run again. Look for the page first, as the recurring-task creation does.
 
 ## Switching an automation on and off
 

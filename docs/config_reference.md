@@ -74,9 +74,9 @@ Each column is a numbered list, one message per line: `1. [source] header: text.
 | `[config]` | Reading and applying the code block: TOML errors, bad IDs, unknown keys, an apply that failed while an older config keeps running |
 | `[config-edit]` | The code block was edited but Config Version was not changed |
 | `[config.toml]` | A value in `config.toml` that could not be used |
-| `[governance]` | A governance pass failed |
+| `[governance]` | A governance pass failed, or part of it could not read or write in Notion (a timeout, for example). The pass is run again after 5 minutes, up to 3 times; the message clears after a clean pass |
 | `[properties]` | A property named in `property_automations` (or the closed-date column of a `recurring_tasks` pair) is not a column of its data source, or a column an automation writes (`First X`, `X Update Count`) does not exist |
-| `[poll]` | Polling a data source failed, an automation failed on a page, or a write to a page failed (one message per kind of problem, with the number of pages hit; clears when a poll has no such problem) |
+| `[poll]` | Polling a data source failed, an automation failed on a page, or a write to a page failed (one message per kind of problem, with the number of pages hit; clears when a poll has no such problem). A failed poll is asked for again at the next poll, and a failed page is run again up to 3 times |
 | `[inheritance]` | The copy settings name properties that are missing or cannot be copied |
 | `[recreation]` | The config row was deleted and a new one was created; it links every earlier row |
 

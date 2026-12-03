@@ -21,6 +21,7 @@ Living design document. Sections are deleted when a feature is implemented and i
 - [Improvement: Migrate to Notion data sources (API 2025-09-03+)](#improvement--migrate-to-notion-data-sources--api-2025-09-03-)
 - [Feature: Pursuit Hierarchy and Habit-to-Pursuit Link](#feature--pursuit-hierarchy-and-habit-to-pursuit-link)
 - [Design Change Requests (2026-11-13)](#design-change-requests-2026-11-13)
+- [Improvement: Network Failure Resilience](#improvement-network-failure-resilience-2026-12-03)
 - [Undeveloped Ideas](#undeveloped-ideas)
 
 ---
@@ -777,13 +778,8 @@ The user wants flexibility as an ADHD accommodation: on a low-energy day tag the
 
 **Status:** Recorded, not implemented. Each item lists its cost to change or undo. The Configuration Hub direction is in its own subsection under "Configuration Hub".
 
-### 1. Habit overdue handling (user rule)
-Habits never autoclose. Grace Period (days) is extended to Habits as a roll-forward delay, not a cancel:
-- While now is on or before Due Date end + Grace Period, the task is left untouched and shows as overdue.
-- Once past that, Due Date is set to the current period, Due Date Update Count is reset to 0 and First Due Date is cleared (the existing roll-forward at `recurring_tasks.py` ~1255-1263).
-- Blank or 0 Grace Period keeps today's behavior: roll at the period boundary. No new field.
-
-Example, "read before bed", Day period, Grace Period 1: due Mon. Tue 3am: still inside the grace day, left untouched and overdue. Wed 3am: past due plus grace, Due Date becomes Wed and the update count is 0.
+### 1. Habit overdue handling (user rule) — BUILT 2026-12-03 (issue #10)
+Habits never autoclose; Grace Period (days) is a roll-forward delay, not a cancel. The rule and its tests are recorded in DESIGN.md (Habits, Grace period evaluation, Decision Log "Habit grace period") and `tests/test_habit_grace.py`.
 
 Multiple open Habit tasks are acceptable. They can arise two ways: 1. the user manually created extras, or 2. the user lowered Grace Period so an old overdue task is now past grace and rolls to today, where a task for today may already exist. Neither changes the design.
 
@@ -831,6 +827,21 @@ The user made the Wiki non-public (no longer shared with the Template) for bette
 - **Order:** finish the Configuration Hub design and code first, then write the Hub pages from the working behavior; the drafts that already match shipped behavior can move earlier.
 
 ---
+
+## Improvement: Network Failure Resilience (2026-12-03)
+
+Raised from the prod log of 2026-12-03 (ThinkPad): read timeouts (30 s) and `ConnectionResetError 10054` in the RTD poll, the data source polls and the 03:00 governance pass. Evidence and code reading are in STATUS.md and issue #11. Each item says whether it is built.
+
+| # | Item | State |
+|---|---|---|
+| 1 | **Poll pointer moves only after a successful query** (issue #11). A failed query used to advance `last_polled`, so edits in that window were never polled again. `daemon.poll_data_sources` now matches the RTD poll. | Built 2026-12-03 (`feature/config-hub`), unit-tested |
+| 2 | **A failed governance pass is run again**, up to 3 times, 5 minutes apart (`GOVERNANCE_RETRY_SECONDS`, `GOVERNANCE_MAX_RETRIES` in `daemon.py`), then it waits for the next trigger (daily cron, config change, RTD activation). Before this the daily pass was marked done when it started, a failed fetch was only logged, no recurring task was created that day (until the next 03:00, an RTD activation or a restart) and the Hub reported the pass as clean. Now a failed read, write or task creation inside `run_recurring_governance` is a governance problem (`recurring_tasks.governance_problems()`): shown as an Error on the config row (source `[governance]`), `Last verified time` is not stamped, and the retry is scheduled. | Built 2026-12-03 (`feature/config-hub`), unit-tested (`tests/test_governance_retry.py`); the loop step in `daemon.main` has no automated test |
+| 3 | **Retry reads that time out.** `notion_api.py` uses `Retry(total=3, connect=3, backoff_factor=0.5)` with no `status_forcelist`; urllib3's default retries only idempotent methods, and queries are POST, so a timed-out query is not retried (assumed from library defaults, not tested). Notion's guide retries 429 and 529 and honors `Retry-After`. Plan: allow POST queries (they are reads) to be retried on read timeouts and connection resets, retry 429/5xx with `Retry-After`, never retry page creation or other writes blindly (the silent-success risk in STATUS Open Issues). Lives in Notion_API (shared project), so it needs a release there and a pin bump here. | Planned, not built |
+| 4 | **`timeout=(10, 30)`** (connect vs. read) in `notion_api.py`. | Planned, not built |
+| 5 | **A timeout in the middle of pagination** throws away the pages already read (`_paginate_query`), so one slow page fails the whole pass. Keep retrying the failed page request with the same cursor. | Planned, with item 3 |
+| 6 | **Make the retry constants config.toml keys** (`governance_retry_seconds`, `governance_max_retries`) if the fixed 5 minutes / 3 times proves wrong. Needs the config reference and docs-drift test. | Idea, only if needed |
+| 7 | **Slower queries and API 2026-12-01.** `docs-verified` 2026-12-03 (raw `upgrade-guide-2026-12-01.md`): from `2026-12-01`, Search and Query a data source return only the title property unless `filter_properties` is passed, because computing formulas, rollups and relations for a whole list is slow. Our `query_database` passes none, so switching the header alone would break the automations. Do first, on `2026-03-11` (same behavior on both): pass `filter_properties` with only the properties the bot reads. That may also shorten the queries that time out (a hypothesis: measure the prod query time first). Then switch the header. The other six changes look harmless here (our one status filter is `equals` on an option name; no markdown endpoints; files are stripped); check person names and one-entry limits. No retirement date for `2026-03-11` was found in the versioning page or changelog. | Planned, after 1.3.0 |
+| 8 | **Page-level retry for the per-page automations** (user question 2026-12-03). Today a failed automation or a refused write on a page is shown as a `[poll]` Error and then dropped: the pointer has moved on, the page is not returned again, and the snapshot holds the page as the user left it, so the change that should have triggered the automation (Status to Done, a Due Date edit) is never seen as a difference again. Verified in `daemon.run_automations_on_page` / `poll_database` 2026-12-03; the message even says "tried again when the page changes", which is only true if the user edits it again. Plan: when a page's pass has a failure, keep (page, previous snapshot entry) in a retry list and run the same pass on it at the next poll, up to a cap, then leave it to the Error. Authors of automations do nothing for this; the contract they follow: (a) raise on failure, never swallow an exception (a swallowed one cannot be retried; governance's own `continue` paths are covered by item 2), (b) be safe to run twice on the same (page, previous) pair, which holds for automations that return absolute property values and not for one that creates pages (those must check first, like the recurring task creation does). Transport-level retries (item 3) sit below this and need nothing from the author either. | Built 2026-12-03 (`feature/config-hub`), unit-tested (`tests/test_page_retry.py`): per page, not per data source. `poll_database` keeps a retry list per data source in `RuntimeState.page_retries`; `PAGE_RETRY_MAX` = 3 retries, one per poll; a page edited again meanwhile runs once with its fresh content and the stored previous page; a pass that already created pages is never retried (no duplicates). Live check still to do |
 
 ## Undeveloped Ideas
 

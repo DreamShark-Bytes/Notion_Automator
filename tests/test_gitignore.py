@@ -18,6 +18,7 @@ pytestmark = pytest.mark.skipif(
 MUST_BE_IGNORED = [
     "scratch.md",
     "scratch-archive.md",
+    "scratch-issue.md",
     "STATUS.md",
     "config.toml",
     "config_secrets.toml",
@@ -38,6 +39,7 @@ MUST_BE_IGNORED = [
 MUST_NOT_BE_IGNORED = [
     "docs/upgrade_steps.md",
     "docs/create_your_own_automations.md",
+    "docs/troubleshooting.md",
     "config_example.toml",
     "config_secrets_example.toml",
     "README.md",

@@ -122,6 +122,8 @@ class FakeNotion:
         return [self._page(pid) for pid, p in self.pages.items() if p["ds"] == ds_id.replace("-", "") and pid not in self.trashed]
 
     def archive_page(self, page_id):
+        if page_id.replace("-", "") in {t.replace("-", "") for t in self.trashed}:
+            raise RuntimeError("400 Client Error: Bad Request (the page is already in the trash, as in Notion)")
         self.trashed.add(page_id)
         self.touched.append(page_id)
 
