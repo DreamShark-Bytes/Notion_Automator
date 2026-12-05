@@ -31,7 +31,7 @@ import recurring_tasks
 from recurring_tasks import BOT_CREATED_PAGES_KEY, LogContextFilter, log_context, page_data_source_id
 import hub
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 NOTION_API_MIN_VERSION = "1.4.0"
 
 parser = argparse.ArgumentParser(description="Notion automation daemon")

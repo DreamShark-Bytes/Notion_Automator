@@ -9,6 +9,13 @@
 5. **Make the changes.** Compare your `config.toml` with [`config_example.toml` (project folder)](../config_example.toml): new options appear there first, commented out, with an explanation.
 6. **Start the daemon and read the log.** The first lines show the version, where the token was read from and whether the Configuration Hub is on. Fix anything the log reports before you rely on it.
 
+## Upgrading from 1.3.0 to 1.3.1
+
+No config changes, no new packages and no new Notion columns: do "Every upgrade" steps 1, 3 and 6 (stop the daemon, `git pull`, start it) and check that the first log line shows `1.3.1`. Two things behave differently:
+
+- **A Closed Date on a task that is not Done is cleared by the next governance pass.** The pass runs daily at `day_start_hour`, after a config change and when a failed pass is retried. It looks for tasks whose Status is outside the Complete group and whose Closed Date is set, and empties the date. It does not change Reopen Count, because the task was never closed as far as the bot knows. Before, such a date stayed for ever, the recurring-task code counted the task as closed, and closing it later kept the old date (issue #13). What the bot does when a task is closed or reopened while it runs is unchanged, and so is a restart (a task that is open but has a Closed Date at startup still counts as a missed reopen: Reopen Count goes up by one and the date is cleared). If you type a Closed Date ahead of closing a task, close the task before the next governance pass, or the date is cleared and the bot stamps the time of closing instead.
+- **Log lines say which page they are about (issue #12).** The text after the function name now carries the page or the recurring definition, for example `[auto_closed_date] [page 42c326b7-...] - Compare groups ...` and `[_run_recurring_governance] [RTD definition 42c326b7-...] - ...`. Search the log for the ID to follow one page. Anything of yours that reads the log by its old layout (`[function] - message`) needs to allow the optional tag.
+
 ## Upgrading from 1.2.x to 1.3.0 (the Configuration Hub release)
 
 This release moves what to automate out of `config.toml` and into a Notion row, so there are several steps. Do them in this order. The daemon stays stopped from step 1 until step 7.
