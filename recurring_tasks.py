@@ -9,6 +9,7 @@ Call init() at daemon startup before using any functions here.
 
 from __future__ import annotations
 import calendar
+import contextvars
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,20 @@ if TYPE_CHECKING:
     from notion_api import NotionClient
 
 logger = logging.getLogger(__name__)
+
+# What the log lines being written are about, for example "page 42c3..." while a page's automations run or
+# "RTD definition 42c3..." while governance handles one definition. daemon._configure_logging adds it to every line.
+log_context: contextvars.ContextVar[str | None] = contextvars.ContextVar("log_context", default=None)
+
+
+class LogContextFilter(logging.Filter):
+    """Adds ` [<log_context>]` to a log record (empty text outside any context), so a line can be matched to its
+    page. Attach it to the handlers: a handler filter sees records from every logger, a logger filter would not."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        context = log_context.get()
+        record.log_context = f" [{context}]" if context else ""
+        return True
 
 
 def page_data_source_id(page: dict) -> str:
@@ -1216,6 +1231,16 @@ def _period_quota(cadence_type: str | None, cadence_n: float | None, def_name: s
 
 
 def run_recurring_governance(client: "NotionClient") -> list[dict]:
+    """Governance pass for recurring task definitions (see _run_recurring_governance); the log lines of each
+    definition carry its ID."""
+    token = log_context.set(None)
+    try:
+        return _run_recurring_governance(client)
+    finally:
+        log_context.reset(token)
+
+
+def _run_recurring_governance(client: "NotionClient") -> list[dict]:
     """
     Governance pass for recurring task definitions.
 
@@ -1239,6 +1264,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
     created_pages: list[dict] = []
 
     for pair in _rtd_pairs:
+        log_context.set(None)   # the previous pair's last definition must not label this pair's lines
         _load_task_db_schema(client, pair)
         closed_date_field = pair.get("closed_date_field", "Closed Date")
         schema = pair.get("_task_schema") or set()
@@ -1287,6 +1313,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
         now = datetime.now().astimezone()
         for definition in definitions:
             def_id = definition["id"]
+            log_context.set(f"RTD definition {def_id}")   # stays until the next definition or pair (the body has many `continue`s)
             def_name = _get_title(definition)
             cadence_type = _get_select(definition, "Cadence Type")
             if cadence_type == "N per period":  # legacy name
@@ -1708,6 +1735,7 @@ def run_recurring_governance(client: "NotionClient") -> list[dict]:
                     logger.error(f"Failed to update Current Period on RTD '{def_name}': {e}")
                     _note_governance_problem("current period", f"recurring tasks: could not update Current Period on a definition: {e}. {_RETRY_FIX}")
 
+    log_context.set(None)
     logger.info("Recurring task governance complete.")
     return created_pages
 
