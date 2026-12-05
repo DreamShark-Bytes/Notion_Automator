@@ -28,7 +28,7 @@ import notion_api as _notion_api
 from automations import AUTOMATIONS, GOVERNANCE, register_data_source, clear_data_sources, property_warnings, _data_source_configs
 from bot_notes import clear_bot_notes, flush_bot_notes
 import recurring_tasks
-from recurring_tasks import BOT_CREATED_PAGES_KEY, page_data_source_id
+from recurring_tasks import BOT_CREATED_PAGES_KEY, LogContextFilter, log_context, page_data_source_id
 import hub
 
 VERSION = "1.3.0"
@@ -62,13 +62,12 @@ parser.add_argument(
 )
 logger = logging.getLogger(__name__)
 
-
 def _configure_logging(debug: bool) -> None:
     """Console, rotating file and 48-hour debug file handlers. Called once, by main()."""
     from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 
     log_level = logging.DEBUG if debug else logging.INFO
-    log_fmt = logging.Formatter("%(asctime)s - %(levelname)s - [%(funcName)s] - %(message)s")
+    log_fmt = logging.Formatter("%(asctime)s - %(levelname)s - [%(funcName)s]%(log_context)s - %(message)s")
 
     stream_handler = logging.StreamHandler()
     stream_handler.setLevel(log_level)
@@ -91,6 +90,9 @@ def _configure_logging(debug: bool) -> None:
     )
     debug_handler.setLevel(logging.DEBUG)
     debug_handler.setFormatter(log_fmt)
+
+    for handler in (stream_handler, rotating_handler, debug_handler):
+        handler.addFilter(LogContextFilter())   # a handler filter sees records from every logger; a logger filter would not
 
     logging.basicConfig(
         level=logging.DEBUG,  # Root at DEBUG so debug_handler receives all records.
@@ -316,6 +318,18 @@ def _track_page_retry(retries: dict[str, dict], page: dict, prev_page: dict | No
 
 
 def run_automations_on_page(
+    client: NotionClient, page: dict, prev_page: dict | None, problems: dict[str, list] | None = None,
+    failed: set[str] | None = None,
+) -> tuple[dict | None, list[dict]]:
+    """Run the automations on one page (see _run_automations_on_page); every log line written meanwhile names the page."""
+    token = log_context.set(f"page {page.get('id')}")
+    try:
+        return _run_automations_on_page(client, page, prev_page, problems, failed)
+    finally:
+        log_context.reset(token)
+
+
+def _run_automations_on_page(
     client: NotionClient, page: dict, prev_page: dict | None, problems: dict[str, list] | None = None,
     failed: set[str] | None = None,
 ) -> tuple[dict | None, list[dict]]:

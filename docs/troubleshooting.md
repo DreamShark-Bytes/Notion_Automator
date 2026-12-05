@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with the config row in Notion: its **Errors** and **Warnings** columns say what is wrong, each with a "Fix:" sentence, and the **Report** column shows when the program last ran. The daemon log has the detail: `notion_daemon.log` in the project folder (the last 3 rotated files are kept as `notion_daemon.log.1` to `.3`), or `journalctl -u notion-daemon -f` on Linux.
+Start with the config row in Notion: its **Errors** and **Warnings** columns say what is wrong, each with a "Fix:" sentence, and the **Report** column shows when the program last ran. The daemon log has the detail: `notion_daemon.log` in the project folder (the last 3 rotated files are kept as `notion_daemon.log.1` to `.3`), or `journalctl -u notion-daemon -f` on Linux. A line written while a page's automations run carries the page, for example `[auto_closed_date] [page 42c326b7-...] - Compare groups ...`, and a line from the recurring-task governance pass carries the definition: `[_run_recurring_governance] [RTD definition 42c326b7-...] - ...`. Search the log for that ID to follow one page.
 
 ## Timeouts and dropped connections
 

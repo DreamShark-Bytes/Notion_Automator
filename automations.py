@@ -205,6 +205,9 @@ def _resolve_tracking_fields(flags: dict, config_key: str, data_source_id: str) 
 #  Automation: manage "Closed Date" and "Reopen Count"
 # ------------------------------------------------------------------ #
 
+STATUS_FIELD = "Status"
+DONE_GROUP   = "Complete"
+
 def auto_closed_date(client: "NotionClient", page: dict, prev_page: dict | None) -> dict:
     """
     Manages 'Closed Date' and 'Reopen Count' across close and reopen transitions.
@@ -228,9 +231,6 @@ def auto_closed_date(client: "NotionClient", page: dict, prev_page: dict | None)
     if not closed_date_field:
         return {}
     reopen_count_field = flags.get("reopen_count_field")
-
-    STATUS_FIELD = "Status"
-    DONE_GROUP   = "Complete"
 
     current_group = _get_status_group(client, page, STATUS_FIELD)
     prev_group    = _get_status_group(client, prev_page, STATUS_FIELD)
@@ -285,6 +285,56 @@ def auto_closed_date(client: "NotionClient", page: dict, prev_page: dict | None)
         return updates
 
     return updates
+
+
+def governance_clear_open_closed_dates(client: "NotionClient") -> list[dict]:
+    """
+    Governance (daily pass, config apply, retry): clear 'Closed Date' on tasks that are not in the Complete group.
+
+    Polling clears a Closed Date only on a Complete -> non-Complete transition (auto_closed_date), so a date set
+    on an open task (typed ahead of closing it, or copied in by a template or button) would stay for ever and
+    recurring_tasks._is_open would see the task as closed. Clearing happens here and not in the poll because the
+    user may set the date a moment before closing the task.
+
+    Reopen Count is NOT incremented: the daemon was running, so a real reopen was seen by the poll. A daemon
+    restart does not rely on this function: its init pass (auto_closed_date) treats such a task as a missed reopen
+    and increments first, and it runs before the startup governance pass, so nothing is left here.
+
+    One query per data source with two kinds of filter in one `and`: Closed Date is not empty, and Status is none of
+    the options in the Complete group (the group filter operators of the Notion API need a beta header).
+    Raises after trying every page if any write failed, so the governance pass is retried.
+    """
+    failed: list[str] = []
+    for data_source_id, cfg in _data_source_configs.items():
+        closed_date_field = cfg.get("closed_date_field")
+        if not closed_date_field:
+            continue
+        properties = client.get_schema(data_source_id).get("properties", {})
+        status_schema = (properties.get(STATUS_FIELD) or {}).get("status")
+        if closed_date_field not in properties or status_schema is None:
+            logger.warning(f"Data source {data_source_id}: no '{closed_date_field}' or no status property '{STATUS_FIELD}': "
+                           f"not clearing Closed Dates of open tasks.")
+            continue
+        done_ids = {oid for group in status_schema.get("groups", []) if group.get("name") == DONE_GROUP
+                    for oid in group.get("option_ids", [])}
+        done_names = [o["name"] for o in status_schema.get("options", []) if o.get("id") in done_ids]
+        if not done_names:
+            logger.warning(f"Data source {data_source_id}: the status property has no '{DONE_GROUP}' group: "
+                           f"not clearing Closed Dates of open tasks.")
+            continue
+        filter_payload = {"and": [{"property": closed_date_field, "date": {"is_not_empty": True}}]
+                                 + [{"property": STATUS_FIELD, "status": {"does_not_equal": name}} for name in done_names]}
+        for page in client.query_database(data_source_id, filter_payload):
+            logger.info(f"Governance: page {page['id']} is not {DONE_GROUP} but has {closed_date_field} — clearing it "
+                        f"(Reopen Count unchanged).")
+            try:
+                client.update_page_properties(page["id"], {closed_date_field: {"date": None}})
+            except Exception as e:
+                logger.error(f"Governance: could not clear {closed_date_field} on page {page['id']}: {e}")
+                failed.append(page["id"])
+    if failed:
+        raise RuntimeError(f"could not clear Closed Date on {len(failed)} page(s): {', '.join(failed)}")
+    return []
 
 
 # ------------------------------------------------------------------ #
@@ -459,4 +509,5 @@ AUTOMATIONS = [
 # After all GOVERNANCE functions complete, Bot Notes are flushed and cleared.
 GOVERNANCE = [
     run_recurring_governance,
+    governance_clear_open_closed_dates,
 ]

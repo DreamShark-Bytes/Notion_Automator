@@ -270,7 +270,7 @@ Logs are written to `notion_daemon.log` in the project directory.
 
 ## Closed Date Stamping
 
-Automatically stamps a **Closed Date** field when a task moves to the Done status group, and clears it if the task is reopened. If you pre-fill Closed Date before closing (e.g. to backdate a completion), the bot leaves your value in place.
+Automatically stamps a **Closed Date** field when a task moves to the Done status group, and clears it if the task is reopened. If you pre-fill Closed Date before closing (e.g. to backdate a completion), the bot leaves your value in place. A Closed Date on a task that is not Done is cleared by the next governance pass (daily at `day_start_hour`, after a config change, or the retry of a failed pass), not by the poll, so you have until then to close the task. Reopen Count is not changed by this.
 
 On daemon startup, any task already in Done without a Closed Date gets backfilled from its `last_edited_time`.
 
@@ -296,7 +296,7 @@ Increments a **Reopen Count** field each time a task moves out of the Done statu
 
 Requires Closed Date Stamping to be enabled, since reopen detection relies on the same status transition logic.
 
-**Daemon-downtime recovery:** if a task was closed while the daemon was running (Closed Date stamped), then the user reopened it while the daemon was offline, the daemon will see a non-Complete task that still has a Closed Date set when it restarts. It treats this as a missed reopen: Reopen Count is incremented and Closed Date is cleared. This is self-healing — no manual correction needed.
+**Daemon-downtime recovery:** if a task was closed while the daemon was running (Closed Date stamped), then the user reopened it while the daemon was offline, the daemon will see a non-Complete task that still has a Closed Date set when it restarts. It treats this as a missed reopen: Reopen Count is incremented and Closed Date is cleared. This is self-healing — no manual correction needed. (A governance pass while the daemon is running only clears the date: it did not miss a reopen, so Reopen Count stays.)
 
 ### Notion setup
 

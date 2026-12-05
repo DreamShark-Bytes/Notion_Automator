@@ -353,6 +353,7 @@ The key pattern: during the startup governance pass, `prev_page=page` is passed 
 **Governance:**
 - If status is `Complete` and `Closed Date` is empty: backfill with `last_edited_time`. Applies to both recurring and non-recurring tasks.
 - If `Reopen Count` is null: initialize to `0`.
+- If status is NOT in the `Complete` group and `Closed Date` is set, and the daemon has been running (governance pass: daily cron, config apply, retry): clear `Closed Date`; do NOT increment `Reopen Count`. The poll does not do this: it clears the date only on a `Complete` → non-`Complete` transition (existing logic), never on an open task that merely has a date, because the user may set the date a moment before closing the task. Implemented by `governance_clear_open_closed_dates` (GOVERNANCE): one query per data source, filter `and` of [Closed Date not empty, Status is none of the options of the `Complete` group] (the group operators of the API need a beta header). A daemon restart is different: its init pass treats the same state as a missed reopen (increment, then clear) and runs before the startup governance pass.
 
 **Notion fields required:**
 
@@ -794,6 +795,7 @@ Resolved design decisions. Each entry states the rule and the reason so future c
 - On reopen: bot clears `Closed Date` and increments `Reopen Count`. Guarantees the next close always sees an empty `Closed Date` and stamps correctly — no stale dates persist across reopen cycles.
 - Reason for reopen clear: Notion does not clear date fields on status change. Without explicit clearing, a stale `Closed Date` would cause `auto_closed_date` to skip stamping on the next close (recurring task path: "already set → leave it").
 - **Missed reopen during daemon downtime:** if a task was closed while the daemon was running (Closed Date stamped), then the user reopened it while the daemon was down, the daemon will see a non-Complete task with `Closed Date` still set on the next startup. `auto_closed_date` treats this as a missed reopen: it increments `Reopen Count` first (using `Closed Date` as the signal), then clears `Closed Date`. No transition detection (`prev_page`) needed — the field state alone is sufficient.
+- **Open task with a Closed Date while the daemon runs (2026-12-05, issue #13):** the date may come from the user, a Notion button or a template (the 2026-12-04 prod log shows a page first seen as To-do with Closed Date and no bot write). The poll must not clear it (the user may be about to close the task); the next governance pass clears it without touching Reopen Count, because the daemon was running and a real reopen would have been seen by the poll as a transition. `recurring_tasks._is_open` treats "no Closed Date" as open, which is why a left-over date matters. A config apply runs the init pass only for data sources new to the daemon; the in-memory snapshots of the others are kept.
 - `Reopen Count` is NOT inherited when a new recurring task is created — new tasks start at 0.
 
 **[Q11] Appointments: explicitly not being designed or implemented in this project.**

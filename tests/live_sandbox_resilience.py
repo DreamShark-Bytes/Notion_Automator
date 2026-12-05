@@ -15,8 +15,12 @@ Scenarios:
   alone with a Grace Period of 1 (a task is created for today's period, like a Responsibility with a grace period);
 - the real daemon loop: daemon.main() runs against the sandbox for three cycles with a failed first poll and a failed
   first governance pass injected; the page edited during the failed poll is processed, and the loop runs the failed
-  governance pass again, which rolls the Habit and creates today's task for the lingering one.
+  governance pass again, which rolls the Habit and creates today's task for the lingering one;
+- the same run, issue #13 and #12: that governance pass clears the Closed Date of an open task (a poll in between
+  did not) and keeps the Closed Date of a Done task, and the log written by the real daemon._configure_logging names
+  the page on the automation lines and the definition on the recurring-governance lines (issue #12).
 """
+import logging
 import os
 import sys
 import tempfile
@@ -225,6 +229,13 @@ def scenario_daemon_loop(client, page_id: str, created: list, res: sb.Results) -
 
     def after_cycle_1():                             # five minutes later: the retry of the failed governance pass is due
         res.check(daemon._governance_retry["due"] is not None, "the failed startup governance pass scheduled a retry")
+        # An open task with a Closed Date and a Done task with one, created while the daemon runs: polling must leave
+        # both alone; the governance retry must clear only the open one.
+        for key, status in (("open_with_date", "Not started"), ("done_with_date", "Done")):
+            page = client.create_page(tasks, {"Name": _title(f"{key} governance check"), "Status": {"status": {"name": status}},
+                                              "Closed Date": {"date": {"start": "2026-12-01"}}})
+            created.append(("page", page["id"]))
+            edited[key] = page["id"]
         real_sleep(4)                                # let Notion's query index see the page edited during the failed poll
         daemon._governance_retry["due"] = time.monotonic() - 1
 
@@ -233,6 +244,9 @@ def scenario_daemon_loop(client, page_id: str, created: list, res: sb.Results) -
             f.write(f'config_hub_data_source_id = "{cfg_ds}"\npoll_interval = 60\nday_start_hour = 3\n')
         callbacks = iter([after_cycle_1, lambda: None])
         saved = (os.getcwd(), sys.argv[:], daemon.NotionClient, daemon._configure_logging, time.sleep, hub.resolve_token)
+        root_logger = logging.getLogger()
+        saved_handlers, saved_level = root_logger.handlers[:], root_logger.level
+        root_logger.handlers.clear()                 # so the real _configure_logging installs its handlers
 
         def fake_sleep(seconds):
             try:
@@ -245,7 +259,6 @@ def scenario_daemon_loop(client, page_id: str, created: list, res: sb.Results) -
             sys.argv = ["daemon.py", "--config", os.path.join(tmp, "config.toml")]
             daemon.NotionClient = lambda *a, **k: loop_client      # the sandbox client; main() never needs the token
             hub.resolve_token = lambda cfg, secrets=None: "unused"
-            daemon._configure_logging = lambda debug: None
             daemon._governance_retry.update(due=None, retries=0)
             time.sleep = fake_sleep
             try:
@@ -258,6 +271,18 @@ def scenario_daemon_loop(client, page_id: str, created: list, res: sb.Results) -
             daemon._configure_logging, daemon.NotionClient = saved[3], saved[2]
             sys.argv = saved[1]
             os.chdir(saved[0])
+            for handler in root_logger.handlers[:]:
+                handler.close()
+            root_logger.handlers[:] = saved_handlers
+            root_logger.setLevel(saved_level)
+        with open(os.path.join(tmp, "notion_daemon.log"), encoding="utf-8") as f:
+            log_text = f.read()
+    res.check(any(f"[auto_closed_date] [page {edited.get('id')}]" in line for line in log_text.splitlines()),
+              "the real log names the page on an auto_closed_date line")
+    res.check(any("[RTD definition " in line for line in log_text.splitlines()),
+              "the real log names the definition on a recurring-governance line")
+    res.check(_closed_date(client, edited.get("open_with_date", "")) is None, "the governance retry cleared the Closed Date of the open task")
+    res.check(_closed_date(client, edited.get("done_with_date", "")) is not None, "the governance retry kept the Closed Date of the Done task")
     res.check("id" in edited, "the failed poll happened (a page was edited during it)")
     res.check("id" in edited and _closed_date(client, edited["id"]) is not None, "the page edited during the failed poll is processed by a later poll: Closed Date stamped")
     res.check(_due_start(client, rolled)[:10] == logical_today.isoformat(), "the loop's retry of the failed governance pass rolled the Habit")
